@@ -480,15 +480,15 @@ func (s *mailboxServer) add(c *client, req request) error {
 
 // makeRoom makes room for n more bytes in box. If someone fills up the relay,
 // mailboxes that nobody is connected to have to go first, and then the largest.
-// It returns false if that is this one.
+// It returns false if that is box.
 func (s *mailboxServer) makeRoom(box *mailbox, n int) bool {
 	if box.size+n > s.limits.mailbox {
 		return false
 	}
+	if s.stored+n > s.limits.stored {
+		s.emptyAbandoned(s.limits.stored*7/8 - n)
+	}
 	for s.stored+n > s.limits.stored {
-		if s.dropAbandoned() {
-			continue
-		}
 		k, size := s.largest()
 		if box.size+n >= size {
 			return false
@@ -496,6 +496,28 @@ func (s *mailboxServer) makeRoom(box *mailbox, n int) bool {
 		s.deleteMailbox(k)
 	}
 	return true
+}
+
+// emptyAbandoned drops mailboxes that nobody has been connected to for the longest
+// time, until no more than the given number of bytes is stored. As it has to look
+// at all mailboxes, it should make enough room for a while.
+func (s *mailboxServer) emptyAbandoned(stored int) {
+	var abandoned []key
+	for k, box := range s.mailboxes {
+		// An empty one frees nothing, and may be about to be opened.
+		if len(box.listeners) == 0 && box.size > 0 {
+			abandoned = append(abandoned, k)
+		}
+	}
+	slices.SortFunc(abandoned, func(a, b key) int {
+		return s.mailboxes[a].touched.Compare(s.mailboxes[b].touched)
+	})
+	for _, k := range abandoned {
+		if s.stored <= stored {
+			return
+		}
+		s.deleteMailbox(k)
+	}
 }
 
 func (s *mailboxServer) largest() (largest key, size int) {

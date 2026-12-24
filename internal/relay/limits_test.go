@@ -166,6 +166,9 @@ func TestAbandonedMailboxesGoFirst(t *testing.T) {
 	s := newMailboxServer()
 	s.limits.stored = 20_000
 	a, b := join(t, s, "a", "1"), join(t, s, "b", "1")
+	// Someone who is about to open their mailbox is not connected to it yet.
+	early := newMember(t, s, "e")
+	mailbox := early.must(request{Type: "claim", Nameplate: "2"})["mailbox"]
 	for i := range 100 {
 		c := join(t, s, "c", fmt.Sprint(10+i))
 		if err := c.add("x", 1000); err != nil {
@@ -180,6 +183,9 @@ func TestAbandonedMailboxesGoFirst(t *testing.T) {
 	}
 	if a.gone || b.gone || b.take() != "xxxxxxxxxx" {
 		t.Error("the mailbox in use is gone")
+	}
+	if late := newMember(t, s, "l"); late.must(request{Type: "claim", Nameplate: "2"})["mailbox"] != mailbox {
+		t.Error("the empty mailbox is gone")
 	}
 	s.check(t)
 }
