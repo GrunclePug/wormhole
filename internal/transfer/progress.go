@@ -4,11 +4,10 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"sync"
 	"time"
 )
 
-// FormatBytes converts raw byte count into human-readable representation (e.g., "12.4 MB").
+// FormatBytes renders a size for humans, such as "12.4 MB".
 func FormatBytes(b int64) string {
 	const unit = 1000
 	if b < unit {
@@ -22,72 +21,53 @@ func FormatBytes(b int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "kMGTPE"[exp])
 }
 
-// ProgressBar renders a clean inline progress status to an io.Writer (e.g. stderr).
-type ProgressBar struct {
-	w         io.Writer
-	total     int64
-	current   int64
-	startTime time.Time
-	mu        sync.Mutex
-	disabled  bool
+const (
+	barWidth    = 25
+	barInterval = 100 * time.Millisecond
+)
+
+// progress draws a progress bar. With a nil writer it does nothing.
+type progress struct {
+	w       io.Writer
+	total   int64
+	offset  int64 // where this transfer started
+	current int64
+	start   time.Time
+	drawn   time.Time
 }
 
-// NewProgressBar creates a progress bar writing to w.
-func NewProgressBar(w io.Writer, total int64, disabled bool) *ProgressBar {
-	return &ProgressBar{
-		w:         w,
-		total:     total,
-		startTime: time.Now(),
-		disabled:  disabled,
+func newProgress(w io.Writer, total, offset int64) *progress {
+	return &progress{w: w, total: total, offset: offset, current: offset, start: time.Now()}
+}
+
+// set records that n more bytes than at the start are done.
+func (p *progress) set(n int64) {
+	p.current = p.offset + n
+	if p.w != nil && time.Since(p.drawn) >= barInterval {
+		p.draw()
 	}
 }
 
-// Update updates the current byte count and re-renders the bar.
-func (p *ProgressBar) Update(current int64) {
-	if p.disabled || p.w == nil {
-		return
+func (p *progress) finish() {
+	if p.w != nil {
+		p.draw()
+		fmt.Fprintln(p.w)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+}
 
-	p.current = current
-	elapsed := time.Since(p.startTime).Seconds()
-	if elapsed <= 0 {
-		elapsed = 0.001
-	}
-
-	rate := float64(current) / elapsed
-	rateStr := fmt.Sprintf("%s/s", FormatBytes(int64(rate)))
-
+func (p *progress) draw() {
+	p.drawn = time.Now()
+	fraction := 1.0
 	if p.total > 0 {
-		percent := float64(current) / float64(p.total) * 100
-		if percent > 100 {
-			percent = 100
-		}
-		width := 25
-		completed := int(float64(width) * (float64(current) / float64(p.total)))
-		if completed > width {
-			completed = width
-		}
-		bar := strings.Repeat("=", completed)
-		if completed < width {
-			bar += ">" + strings.Repeat(" ", width-completed-1)
-		}
-
-		fmt.Fprintf(p.w, "\r[%s] %s / %s (%.0f%%) %s",
-			bar, FormatBytes(current), FormatBytes(p.total), percent, rateStr)
-	} else {
-		// Indeterminate size
-		fmt.Fprintf(p.w, "\rTransferred: %s (%s)", FormatBytes(current), rateStr)
+		fraction = float64(p.current) / float64(p.total)
 	}
-}
-
-// Finish writes a newline at the end of progress output.
-func (p *ProgressBar) Finish() {
-	if p.disabled || p.w == nil {
-		return
+	done := int(fraction * barWidth)
+	bar := strings.Repeat("=", done)
+	if done < barWidth {
+		bar += ">" + strings.Repeat(" ", barWidth-done-1)
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	fmt.Fprintln(p.w)
+	rate := float64(p.current-p.offset) / max(time.Since(p.start).Seconds(), 0.001)
+	// Clear to the end of the line, since the text can get shorter.
+	fmt.Fprintf(p.w, "\r[%s] %s / %s (%.0f%%) %s/s\x1b[K",
+		bar, FormatBytes(p.current), FormatBytes(p.total), fraction*100, FormatBytes(int64(rate)))
 }

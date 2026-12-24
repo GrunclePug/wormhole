@@ -1,157 +1,274 @@
-package tunnel_test
+package tunnel
 
 import (
+	"bytes"
 	"context"
-	"fmt"
+	"errors"
 	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
-	"sync"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/grunclepug/wormhole/internal/relay"
+	"github.com/grunclepug/wormhole/internal/relay/relaytest"
 	"github.com/grunclepug/wormhole/internal/rendezvous"
 	"github.com/grunclepug/wormhole/internal/transit"
-	"github.com/grunclepug/wormhole/internal/tunnel"
-	"github.com/hashicorp/yamux"
 )
 
-func TestTunnelE2E(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+var loopback = transit.Options{Relay: "tcp:127.0.0.1:1", Listen: "127.0.0.1:0"}
 
-	// 1. Start target HTTP server
-	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "Hello through Wormhole Tunnel! Path: %s", r.URL.Path)
+func testContext(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// connectPair returns both ends of a tunnel.
+func connectPair(t *testing.T, ctx context.Context) (host, client *Tunnel) {
+	t.Helper()
+	url, _ := relaytest.Start(t)
+	open := func(connect func(context.Context, *rendezvous.Session, transit.Options) (*Tunnel, error)) (*Tunnel, error) {
+		sess, err := rendezvous.NewSessionWithCode(ctx, url, "test", "1-a-b")
+		if err != nil {
+			return nil, err
+		}
+		defer sess.Close(ctx, rendezvous.MoodHappy)
+		if _, err := sess.EstablishKey(ctx); err != nil {
+			return nil, err
+		}
+		return connect(ctx, sess, loopback)
+	}
+	type result struct {
+		t   *Tunnel
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() { h, err := open(Host); ch <- result{h, err} }()
+	client, err := open(Join)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := <-ch
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	t.Cleanup(func() { client.Close(); r.t.Close() })
+	return r.t, client
+}
+
+// target runs handle for every connection to the address it returns.
+func target(t *testing.T, handle func(*net.TCPConn)) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); handle(c.(*net.TCPConn)) }()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+type running struct {
+	host, client chan error
+	addr         string
+}
+
+// run starts both ends of a tunnel to targetAddr.
+func run(t *testing.T, ctx, hostCtx context.Context, targetAddr string) running {
+	t.Helper()
+	h, c := connectPair(t, ctx)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := running{make(chan error, 1), make(chan error, 1), ln.Addr().String()}
+	go func() { r.host <- h.Forward(hostCtx, targetAddr, io.Discard) }()
+	go func() { r.client <- c.Listen(ctx, ln) }()
+	return r
+}
+
+func dial(t *testing.T, addr string) *net.TCPConn {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	return c.(*net.TCPConn)
+}
+
+func waitFor(t *testing.T, what string, ch chan error) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s is still running", what)
+		return nil
+	}
+}
+
+// TestRequestAndReply finishes its requests with a half-close, as a client of
+// a one-shot protocol does, over several connections at once.
+func TestRequestAndReply(t *testing.T) {
+	ctx := testContext(t)
+	payload := strings.Repeat("0123456789abcdef", 100_000)
+	r := run(t, ctx, ctx, target(t, func(c *net.TCPConn) {
+		data, _ := io.ReadAll(c)
+		c.Write(bytes.ToUpper(data))
 	}))
-	defer targetServer.Close()
+	errc := make(chan error, 4)
+	for range cap(errc) {
+		c := dial(t, r.addr)
+		go func() {
+			io.WriteString(c, payload)
+			c.CloseWrite()
+			got, err := io.ReadAll(c)
+			if err == nil && string(got) != strings.ToUpper(payload) {
+				err = errors.New("wrong reply")
+			}
+			errc <- err
+		}()
+	}
+	for range cap(errc) {
+		if err := waitFor(t, "a request", errc); err != nil {
+			t.Error(err)
+		}
+	}
+}
 
-	targetAddr := targetServer.Listener.Addr().String()
+// TestLeaving: when one end stops, both must return, even with a connection
+// still open. Neither used to.
+func TestLeaving(t *testing.T) {
+	for _, tt := range []string{"host stops", "client stops"} {
+		t.Run(tt, func(t *testing.T) {
+			ctx := testContext(t)
+			hostCtx, stopHost := context.WithCancel(ctx)
+			clientCtx, stopClient := context.WithCancel(ctx)
+			defer stopHost()
+			defer stopClient()
+			h, c := connectPair(t, ctx)
+			addr := target(t, func(c *net.TCPConn) { io.Copy(c, c) })
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			host, client := make(chan error, 1), make(chan error, 1)
+			go func() { host <- h.Forward(hostCtx, addr, io.Discard) }()
+			go func() { client <- c.Listen(clientCtx, ln) }()
 
-	// 2. Start embedded relay & transit server
-	srv := relay.NewServer()
+			conn := dial(t, ln.Addr().String())
+			io.WriteString(conn, "x")
+			if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			stopped, other := host, client
+			if tt == "host stops" {
+				stopHost()
+			} else {
+				stopClient()
+				stopped, other = client, host
+			}
+			if err := waitFor(t, "the end that stopped", stopped); !errors.Is(err, context.Canceled) {
+				t.Errorf("it returned %v", err)
+			}
+			if err := waitFor(t, "the other end", other); !errors.Is(err, ErrPeerLeft) {
+				t.Errorf("the other end returned %v", err)
+			}
+			if _, err := conn.Read(make([]byte, 1)); err == nil {
+				t.Error("the connection is still open")
+			}
+			if c, err := net.Dial("tcp", ln.Addr().String()); err == nil {
+				c.Close()
+				t.Error("still listening")
+			}
+		})
+	}
+}
 
-	wsLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
+// TestAbortedDownload: yamux doesn't tell the host that nobody reads any more.
+func TestAbortedDownload(t *testing.T) {
+	old := stallTimeout
+	stallTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { stallTimeout = old })
+
+	ctx := testContext(t)
+	ended := make(chan error, 1)
+	r := run(t, ctx, ctx, target(t, func(c *net.TCPConn) {
+		for {
+			if _, err := c.Write(make([]byte, 32<<10)); err != nil {
+				ended <- nil
+				return
+			}
+		}
+	}))
+	c := dial(t, r.addr)
+	if _, err := io.ReadFull(c, make([]byte, 1000)); err != nil {
 		t.Fatal(err)
 	}
-	wsAddr := wsLn.Addr().String()
-	_ = wsLn.Close()
+	c.SetLinger(0)
+	c.Close()
+	waitFor(t, "the endless download", ended)
+}
 
-	transitLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+func TestTargetDown(t *testing.T) {
+	ctx := testContext(t)
+	r := run(t, ctx, ctx, "127.0.0.1:1")
+	if data, err := io.ReadAll(dial(t, r.addr)); err != nil || len(data) > 0 {
+		t.Fatalf("got %q, %v", data, err)
 	}
-	transitAddr := transitLn.Addr().String()
-	_ = transitLn.Close()
+}
 
-	go func() {
-		_ = srv.Run(ctx, wsAddr, transitAddr)
-	}()
-	time.Sleep(50 * time.Millisecond)
+// TestPipe is what ssh uses: it must end when the server is done, though
+// nothing closes its input. It used to hang.
+func TestPipe(t *testing.T) {
+	ctx := testContext(t)
+	host, client := connectPair(t, ctx)
+	addr := target(t, func(c *net.TCPConn) {
+		buf := make([]byte, 5)
+		io.ReadFull(c, buf)
+		c.Write(bytes.ToUpper(buf))
+	})
+	go host.Forward(ctx, addr, io.Discard)
 
-	relayURL := "ws://" + wsAddr + "/v1"
-	transitHelper := "tcp:" + transitAddr
-	appID := "test/tunnel"
-
-	// 3. Establish rendezvous sessions
-	sHost, code, err := rendezvous.NewSenderSession(ctx, relayURL, appID, 2)
-	if err != nil {
-		t.Fatalf("host session: %v", err)
+	in, inW := io.Pipe()
+	defer inW.Close()
+	go io.WriteString(inW, "hello")
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() { done <- client.Pipe(ctx, in, &out) }()
+	if err := waitFor(t, "Pipe", done); err != nil || out.String() != "HELLO" {
+		t.Fatalf("got %q, %v", out.String(), err)
 	}
-	defer sHost.Close(context.Background(), "happy")
+}
 
-	sClient, err := rendezvous.NewReceiverSession(ctx, relayURL, appID, code)
-	if err != nil {
-		t.Fatalf("client session: %v", err)
-	}
-	defer sClient.Close(context.Background(), "happy")
-
-	var wgKey sync.WaitGroup
-	wgKey.Add(2)
-	go func() {
-		defer wgKey.Done()
-		_, _, _ = sHost.EstablishKey(ctx)
-	}()
-	go func() {
-		defer wgKey.Done()
-		_, _, _ = sClient.EstablishKey(ctx)
-	}()
-	wgKey.Wait()
-
-	// 4. Connect transit
-	var hostPipe, clientPipe *transit.RecordPipe
-	var hostErr, clientErr error
-	var wgTransit sync.WaitGroup
-	wgTransit.Add(2)
-
-	go func() {
-		defer wgTransit.Done()
-		hostPipe, hostErr = tunnel.ConnectTransit(ctx, sHost, transit.RoleSender, transitHelper)
-	}()
-	go func() {
-		defer wgTransit.Done()
-		clientPipe, clientErr = tunnel.ConnectTransit(ctx, sClient, transit.RoleReceiver, transitHelper)
-	}()
-	wgTransit.Wait()
-
-	if hostErr != nil {
-		t.Fatalf("host transit: %v", hostErr)
-	}
-	if clientErr != nil {
-		t.Fatalf("client transit: %v", clientErr)
-	}
-	defer hostPipe.Close()
-	defer clientPipe.Close()
-
-	// 5. Initialize yamux sessions
-	yHost, err := yamux.Server(hostPipe, nil)
-	if err != nil {
-		t.Fatalf("yamux server: %v", err)
-	}
-	defer yHost.Close()
-
-	yClient, err := yamux.Client(clientPipe, nil)
-	if err != nil {
-		t.Fatalf("yamux client: %v", err)
-	}
-	defer yClient.Close()
-
-	// 6. Start Host forwarder (reverse proxy to target HTTP server)
-	go func() {
-		_ = tunnel.ServeTarget(ctx, yHost, targetAddr, nil)
-	}()
-
-	// 7. Find a free local port for Client listener
-	listenLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	clientListenAddr := listenLn.Addr().String()
-	_ = listenLn.Close()
-
-	// Start Client listener
-	go func() {
-		_ = tunnel.ServeListener(ctx, yClient, clientListenAddr, nil)
-	}()
-	time.Sleep(50 * time.Millisecond)
-
-	// 8. Test HTTP request through the tunnel!
-	resp, err := http.Get("http://" + clientListenAddr + "/test-endpoint")
-	if err != nil {
-		t.Fatalf("GET through tunnel: %v", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("reading response body: %v", err)
-	}
-
-	expected := "Hello through Wormhole Tunnel! Path: /test-endpoint"
-	if string(body) != expected {
-		t.Fatalf("response mismatch: got %q, want %q", string(body), expected)
+func TestAddress(t *testing.T) {
+	for in, want := range map[string]string{
+		"3000":              "127.0.0.1:3000",
+		":3000":             "127.0.0.1:3000", // to net.Listen, this means every interface
+		"0.0.0.0:3000":      "0.0.0.0:3000",
+		"db.example:5432":   "db.example:5432",
+		"[::1]:22":          "[::1]:22",
+		"0":                 "127.0.0.1:0",
+		"65536":             "",
+		"-1":                "",
+		"http":              "",
+		"localhost:http":    "",
+		"localhost":         "",
+		"":                  "",
+		"4-purple-sausages": "",
+	} {
+		if got, err := Address(in); got != want || (err == nil) != (want != "") {
+			t.Errorf("Address(%q) = %q, %v; want %q", in, got, err, want)
+		}
 	}
 }

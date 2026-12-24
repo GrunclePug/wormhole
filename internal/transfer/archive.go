@@ -1,267 +1,181 @@
 package transfer
 
 import (
-	"archive/tar"
 	"archive/zip"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
-	"strings"
 )
 
-var (
-	ErrZipSlip = errors.New("archive: illegal file path (zip slip directory traversal attempt)")
-)
-
-// PackDirectoryZip compresses a directory into a temporary zip file using Deflate compression,
-// matching the python-wormhole "zipfile/deflated" directory mode.
-func PackDirectoryZip(srcDir string) (tempFile *os.File, zipSize int64, numBytes int64, numFiles int, err error) {
-	srcDir = filepath.Clean(srcDir)
-
-	tmp, err := os.CreateTemp("", "wormhole-dir-*.zip")
+// packDirectory writes the contents of dir to w as a zip file. Like the
+// reference client, it follows symbolic links, because the format it shares
+// with other clients has no way to send them.
+func packDirectory(w io.Writer, dir string) (numBytes, numFiles int64, err error) {
+	root, err := os.Stat(dir)
 	if err != nil {
-		return nil, 0, 0, 0, fmt.Errorf("creating temp zip file: %w", err)
+		return 0, 0, err
 	}
+	zw := zip.NewWriter(w)
 
-	zw := zip.NewWriter(tmp)
-
-	err = filepath.Walk(srcDir, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-
-		relPath, err := filepath.Rel(srcDir, path)
+	// parents holds the directories above the current one, to catch links that
+	// lead back up.
+	var walk func(dir, rel string, parents []os.FileInfo) error
+	walk = func(dir, rel string, parents []os.FileInfo) error {
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return err
 		}
-		if relPath == "." {
-			return nil
-		}
-
-		// Use forward slashes in zip headers
-		zipRelPath := filepath.ToSlash(relPath)
-		if info.IsDir() {
-			zipRelPath += "/"
-		}
-
-		header, err := zip.FileInfoHeader(info)
-		if err != nil {
-			return fmt.Errorf("creating zip file info header for %s: %w", relPath, err)
-		}
-		header.Name = zipRelPath
-		header.Method = zip.Deflate
-
-		// Preserve permissions
-		header.ExternalAttrs = uint32(info.Mode().Perm()) << 16
-
-		w, err := zw.CreateHeader(header)
-		if err != nil {
-			return fmt.Errorf("creating zip header for %s: %w", relPath, err)
-		}
-
-		if !info.IsDir() {
-			numFiles++
-			numBytes += info.Size()
-
-			f, err := os.Open(path)
+		for _, e := range entries {
+			file, name := filepath.Join(dir, e.Name()), path.Join(rel, e.Name())
+			st, err := os.Stat(file)
 			if err != nil {
-				return fmt.Errorf("reading file %s: %w", path, err)
+				return err
 			}
-			_, copyErr := io.Copy(w, f)
-			_ = f.Close()
-			if copyErr != nil {
-				return fmt.Errorf("writing zip contents for %s: %w", relPath, copyErr)
+			switch {
+			case st.IsDir():
+				for _, p := range parents {
+					if os.SameFile(p, st) {
+						return fmt.Errorf("%s links back to a directory that contains it", file)
+					}
+				}
+				if _, err := zw.CreateHeader(zipHeader(st, name+"/")); err != nil {
+					return err
+				}
+				if err := walk(file, name, append(parents[:len(parents):len(parents)], st)); err != nil {
+					return err
+				}
+			case st.Mode().IsRegular():
+				n, err := packFile(zw, st, file, name)
+				if err != nil {
+					return err
+				}
+				numBytes += n
+				numFiles++
+			default:
+				return fmt.Errorf("%s is neither a file nor a directory", file)
 			}
 		}
 		return nil
-	})
-
-	if err != nil {
-		_ = zw.Close()
-		_ = tmp.Close()
-		_ = os.Remove(tmp.Name())
-		return nil, 0, 0, 0, err
 	}
-
-	if err := zw.Close(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmp.Name())
-		return nil, 0, 0, 0, fmt.Errorf("closing zip writer: %w", err)
+	if err := walk(dir, "", []os.FileInfo{root}); err != nil {
+		return 0, 0, err
 	}
-
-	st, err := tmp.Stat()
-	if err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmp.Name())
-		return nil, 0, 0, 0, err
-	}
-
-	zipSize = st.Size()
-	// Rewind file to beginning for reading
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmp.Name())
-		return nil, 0, 0, 0, err
-	}
-
-	return tmp, zipSize, numBytes, numFiles, nil
+	return numBytes, numFiles, zw.Close()
 }
 
-// UnpackDirectoryZip extracts a zip archive into destDir with directory traversal protections.
-func UnpackDirectoryZip(r io.ReaderAt, size int64, destDir string) error {
-	destDir = filepath.Clean(destDir)
-	if err := os.MkdirAll(destDir, 0755); err != nil {
-		return fmt.Errorf("creating dest dir %s: %w", destDir, err)
+func packFile(zw *zip.Writer, st os.FileInfo, file, name string) (int64, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return 0, err
 	}
+	defer f.Close()
+	w, err := zw.CreateHeader(zipHeader(st, name))
+	if err != nil {
+		return 0, err
+	}
+	return io.Copy(w, f)
+}
 
+func zipHeader(st os.FileInfo, name string) *zip.FileHeader {
+	h := &zip.FileHeader{Name: name, Method: zip.Deflate, Modified: st.ModTime()}
+	h.SetMode(st.Mode())
+	return h
+}
+
+// unpackDirectory extracts a zip file into dest, which must not exist yet. The
+// archive comes from the peer, so nothing in it is trusted: entries can't leave
+// dest, only files and directories are created, none is written twice, and the
+// total may not exceed maxBytes, the size the user agreed to. If anything is
+// wrong, dest is removed again.
+func unpackDirectory(r io.ReaderAt, size int64, dest string, maxBytes int64) (err error) {
 	zr, err := zip.NewReader(r, size)
 	if err != nil {
-		return fmt.Errorf("reading zip archive: %w", err)
+		return err
 	}
+	if err := os.Mkdir(dest, 0o777); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(dest)
+		}
+	}()
+	// Whatever a name says, a Root doesn't open anything outside of it.
+	root, err := os.OpenRoot(dest)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 
+	left := maxBytes
 	for _, f := range zr.File {
-		targetPath := filepath.Join(destDir, filepath.FromSlash(f.Name))
-		targetPath = filepath.Clean(targetPath)
-
-		// Guard against Zip Slip
-		if !strings.HasPrefix(targetPath, destDir+string(os.PathSeparator)) && targetPath != destDir {
-			return fmt.Errorf("%w: %s", ErrZipSlip, f.Name)
-		}
-
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(targetPath, f.Mode().Perm()); err != nil {
-				return fmt.Errorf("creating directory %s: %w", targetPath, err)
-			}
-			continue
-		}
-
-		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-			return fmt.Errorf("creating parent dir for %s: %w", targetPath, err)
-		}
-
-		rc, err := f.Open()
+		n, err := unpackEntry(root, f, left)
 		if err != nil {
-			return fmt.Errorf("opening file in zip %s: %w", f.Name, err)
+			return fmt.Errorf("unpacking %q: %w", f.Name, err)
 		}
-
-		perm := f.Mode().Perm()
-		if perm == 0 {
-			perm = 0644
-		}
-		outFile, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
-		if err != nil {
-			_ = rc.Close()
-			return fmt.Errorf("creating destination file %s: %w", targetPath, err)
-		}
-
-		_, copyErr := io.Copy(outFile, rc)
-		_ = rc.Close()
-		_ = outFile.Close()
-		if copyErr != nil {
-			return fmt.Errorf("extracting file %s: %w", targetPath, copyErr)
-		}
-
-		// Restore file permissions from ExternalAttrs if available
-		if f.ExternalAttrs != 0 {
-			permAttr := os.FileMode((f.ExternalAttrs >> 16) & 0777)
-			if permAttr != 0 {
-				_ = os.Chmod(targetPath, permAttr)
-			}
-		}
+		left -= n
 	}
-
 	return nil
 }
 
-// PackDirectoryTar streams a directory into a tar.Writer.
-func PackDirectoryTar(srcDir string, w io.Writer) (numBytes int64, numFiles int, err error) {
-	srcDir = filepath.Clean(srcDir)
-	tw := tar.NewWriter(w)
-	defer tw.Close()
+func unpackEntry(root *os.Root, f *zip.File, maxBytes int64) (int64, error) {
+	name := path.Clean(f.Name)
+	if !filepath.IsLocal(name) {
+		return 0, errors.New("the path leads out of the directory")
+	}
+	mode := f.Mode()
+	if mode.IsDir() {
+		// Always leave the owner in, so that the contents can be written.
+		if err := root.MkdirAll(path.Dir(name), 0o777); err != nil {
+			return 0, err
+		}
+		err := root.Mkdir(name, dirPerm(mode))
+		if errors.Is(err, fs.ErrExist) {
+			err = nil
+		}
+		return 0, err
+	}
+	if !mode.IsRegular() {
+		return 0, errors.New("not a file or a directory")
+	}
 
-	err = filepath.Walk(srcDir, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		relPath, err := filepath.Rel(srcDir, path)
-		if err != nil {
-			return err
-		}
-		if relPath == "." {
-			return nil
-		}
-
-		header, err := tar.FileInfoHeader(info, "")
-		if err != nil {
-			return err
-		}
-		header.Name = filepath.ToSlash(relPath)
-
-		if err := tw.WriteHeader(header); err != nil {
-			return err
-		}
-
-		if !info.IsDir() {
-			numFiles++
-			numBytes += info.Size()
-			f, err := os.Open(path)
-			if err != nil {
-				return err
-			}
-			_, copyErr := io.Copy(tw, f)
-			_ = f.Close()
-			if copyErr != nil {
-				return copyErr
-			}
-		}
-		return nil
-	})
-
-	return numBytes, numFiles, err
+	if err := root.MkdirAll(path.Dir(name), 0o777); err != nil {
+		return 0, err
+	}
+	perm := mode.Perm()
+	if perm == 0 {
+		perm = 0o666
+	}
+	in, err := f.Open()
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	out, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return 0, err
+	}
+	// The header may lie about the size, so count what really comes out.
+	n, err := io.Copy(out, io.LimitReader(in, maxBytes+1))
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return n, err
+	}
+	if n > maxBytes {
+		return n, errors.New("the contents are larger than the sender said")
+	}
+	return n, nil
 }
 
-// UnpackDirectoryTar untars a tar stream into destDir.
-func UnpackDirectoryTar(r io.Reader, destDir string) error {
-	destDir = filepath.Clean(destDir)
-	tr := tar.NewReader(r)
-
-	for {
-		header, err := tr.Next()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return err
-		}
-
-		targetPath := filepath.Join(destDir, filepath.FromSlash(header.Name))
-		targetPath = filepath.Clean(targetPath)
-
-		if !strings.HasPrefix(targetPath, destDir+string(os.PathSeparator)) && targetPath != destDir {
-			return fmt.Errorf("%w: %s", ErrZipSlip, header.Name)
-		}
-
-		switch header.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(targetPath, 0755); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-				return err
-			}
-			outFile, err := os.OpenFile(targetPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, header.FileInfo().Mode())
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(outFile, tr); err != nil {
-				_ = outFile.Close()
-				return err
-			}
-			_ = outFile.Close()
-		}
+func dirPerm(mode fs.FileMode) fs.FileMode {
+	if mode.Perm() == 0 {
+		return 0o777
 	}
-	return nil
+	return mode.Perm() | 0o700
 }

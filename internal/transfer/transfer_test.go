@@ -1,433 +1,362 @@
-package transfer_test
+package transfer
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"crypto/rand"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
+	"github.com/grunclepug/wormhole/internal/relay/relaytest"
 	"github.com/grunclepug/wormhole/internal/rendezvous"
-	"github.com/grunclepug/wormhole/internal/transfer"
+	"github.com/grunclepug/wormhole/internal/transit"
 )
 
-type mockRelayServer struct {
-	mu         sync.Mutex
-	nameplates map[string]string
-	mailboxes  map[string][]*clientConn
-	messages   map[string][]rendezvous.MessageMsg
+var loopback = transit.Options{Relay: "tcp:127.0.0.1:1", Listen: "127.0.0.1:0"}
+
+func testContext(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	t.Cleanup(cancel)
+	return ctx
 }
 
-type clientConn struct {
-	conn    *websocket.Conn
-	side    string
-	mailbox string
-}
-
-func newMockRelay() *mockRelayServer {
-	return &mockRelayServer{
-		nameplates: make(map[string]string),
-		mailboxes:  make(map[string][]*clientConn),
-		messages:   make(map[string][]rendezvous.MessageMsg),
-	}
-}
-
-func (s *mockRelayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-	})
+func newSessions(t *testing.T, ctx context.Context) (a, b *rendezvous.Session) {
+	t.Helper()
+	url, _ := relaytest.Start(t)
+	a, err := rendezvous.NewSessionWithCode(ctx, url, "test", "1-a-b")
 	if err != nil {
-		return
+		t.Fatal(err)
 	}
-	defer conn.Close(websocket.StatusNormalClosure, "")
-
-	ctx := r.Context()
-	welcome := rendezvous.WelcomeMsg{
-		Type:    "welcome",
-		Welcome: map[string]any{"motd": "test relay"},
+	b, err = rendezvous.NewSessionWithCode(ctx, url, "test", "1-a-b")
+	if err != nil {
+		t.Fatal(err)
 	}
-	wData, _ := json.Marshal(welcome)
-	_ = conn.Write(ctx, websocket.MessageBinary, wData)
+	errc := make(chan error, 1)
+	go func() { _, err := a.EstablishKey(ctx); errc <- err }()
+	if _, err := b.EstablishKey(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Close(ctx, ""); b.Close(ctx, "") })
+	return a, b
+}
 
-	cc := &clientConn{conn: conn}
+// receiveOptions accepts everything and stores it in dir.
+func receiveOptions(dir string) ReceiveOptions {
+	return ReceiveOptions{Transit: loopback, Status: io.Discard, Output: dir, Accept: true}
+}
 
-	for {
-		msgType, data, err := conn.Read(ctx)
+// exchange runs both sides and returns their errors.
+func exchange(t *testing.T, sender func(context.Context, *rendezvous.Session) error, opts ReceiveOptions) (sendErr, recvErr error) {
+	t.Helper()
+	ctx := testContext(t)
+	a, b := newSessions(t, ctx)
+	errc := make(chan error, 1)
+	go func() { errc <- sender(ctx, a) }()
+	recvErr = Receive(ctx, b, opts)
+	if recvErr != nil {
+		b.Close(ctx, "")
+	}
+	return <-errc, recvErr
+}
+
+func sendPath(t *testing.T, path string) func(context.Context, *rendezvous.Session) error {
+	t.Helper()
+	src, err := OpenPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(src.Close)
+	return func(ctx context.Context, s *rendezvous.Session) error {
+		return Send(ctx, s, src, SendOptions{Transit: loopback, Status: io.Discard})
+	}
+}
+
+// sendOffer makes an offer that this package would never make.
+func sendOffer(off offer, contents []byte) func(context.Context, *rendezvous.Session) error {
+	return func(ctx context.Context, s *rendezvous.Session) error {
+		f, err := tempFile()
 		if err != nil {
-			return
+			return err
 		}
-		if msgType != websocket.MessageBinary && msgType != websocket.MessageText {
-			continue
+		defer f.Close()
+		if _, err := f.Write(contents); err != nil {
+			return err
 		}
-
-		var base rendezvous.BaseMessage
-		if err := json.Unmarshal(data, &base); err != nil {
-			continue
+		if _, err := rewind(f); err != nil {
+			return err
 		}
+		return Send(ctx, s, &Source{file: f, size: int64(len(contents)), offer: off}, SendOptions{Transit: loopback, Status: io.Discard})
+	}
+}
 
-		switch base.Type {
-		case "bind":
-			var b rendezvous.BindMsg
-			_ = json.Unmarshal(data, &b)
-			cc.side = b.Side
+func fileOf(name string, contents []byte) func(context.Context, *rendezvous.Session) error {
+	return sendOffer(offer{File: &fileOffer{Filename: name, Filesize: int64(len(contents))}}, contents)
+}
 
-		case "allocate":
-			s.mu.Lock()
-			np := "1"
-			s.nameplates[np] = "mb-1"
-			s.mu.Unlock()
-			resp, _ := json.Marshal(rendezvous.AllocatedMsg{Type: "allocated", Nameplate: np})
-			_ = conn.Write(ctx, websocket.MessageBinary, resp)
+func write(t *testing.T, path, contents string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
 
-		case "claim":
-			var cl rendezvous.ClaimMsg
-			_ = json.Unmarshal(data, &cl)
-			s.mu.Lock()
-			mb, ok := s.nameplates[cl.Nameplate]
-			if !ok {
-				mb = "mb-" + cl.Nameplate
-				s.nameplates[cl.Nameplate] = mb
-			}
-			s.mu.Unlock()
-			resp, _ := json.Marshal(rendezvous.ClaimedMsg{Type: "claimed", Mailbox: mb})
-			_ = conn.Write(ctx, websocket.MessageBinary, resp)
+func check(t *testing.T, path, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != want {
+		t.Fatalf("%s: %d bytes %.40q, %v; want %d bytes %.40q", path, len(got), got, err, len(want), want)
+	}
+}
 
-		case "release":
-			resp, _ := json.Marshal(rendezvous.ReleasedMsg{Type: "released"})
-			_ = conn.Write(ctx, websocket.MessageBinary, resp)
+// list returns the names in dir, which shows leftovers too.
+func list(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return strings.Join(names, " ")
+}
 
-		case "open":
-			var op rendezvous.OpenMsg
-			_ = json.Unmarshal(data, &op)
-			s.mu.Lock()
-			cc.mailbox = op.Mailbox
-			s.mailboxes[op.Mailbox] = append(s.mailboxes[op.Mailbox], cc)
-			for _, m := range s.messages[op.Mailbox] {
-				mData, _ := json.Marshal(m)
-				_ = conn.Write(ctx, websocket.MessageBinary, mData)
-			}
-			s.mu.Unlock()
+func randomText(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return string(b)
+}
 
-		case "add":
-			var add rendezvous.AddMsg
-			_ = json.Unmarshal(data, &add)
-			s.mu.Lock()
-			msg := rendezvous.MessageMsg{
-				Type:  "message",
-				Side:  cc.side,
-				Phase: add.Phase,
-				Body:  add.Body,
-				ID:    add.ID,
-			}
-			s.messages[cc.mailbox] = append(s.messages[cc.mailbox], msg)
-			mData, _ := json.Marshal(msg)
-			for _, client := range s.mailboxes[cc.mailbox] {
-				_ = client.conn.Write(ctx, websocket.MessageBinary, mData)
-			}
-			s.mu.Unlock()
+func TestText(t *testing.T) {
+	want := strings.Repeat("héllo\n", 20_000) // used to fail above 32 KiB
+	var got string
+	opts := receiveOptions("")
+	opts.Text = func(s string) error { got = s; return nil }
+	sendErr, recvErr := exchange(t, func(ctx context.Context, s *rendezvous.Session) error {
+		return SendText(ctx, s, want)
+	}, opts)
+	if sendErr != nil || recvErr != nil || got != want {
+		t.Fatalf("got %d bytes; %v, %v", len(got), sendErr, recvErr)
+	}
+}
 
-		case "close":
-			resp, _ := json.Marshal(rendezvous.ClosedMsg{Type: "closed"})
-			_ = conn.Write(ctx, websocket.MessageBinary, resp)
+func TestTextNotAcknowledgedUnlessStored(t *testing.T) {
+	opts := receiveOptions("")
+	opts.Text = func(string) error { return errors.New("no clipboard") }
+	sendErr, recvErr := exchange(t, func(ctx context.Context, s *rendezvous.Session) error {
+		return SendText(ctx, s, "x")
+	}, opts)
+	if sendErr == nil || recvErr == nil {
+		t.Fatalf("errors: %v, %v", sendErr, recvErr)
+	}
+}
+
+func TestFile(t *testing.T) {
+	for _, size := range []int{0, 1, 1 << 20} {
+		src, dst := t.TempDir(), t.TempDir()
+		want := randomText(size)
+		write(t, filepath.Join(src, "f.bin"), want)
+		sendErr, recvErr := exchange(t, sendPath(t, filepath.Join(src, "f.bin")), receiveOptions(dst))
+		if sendErr != nil || recvErr != nil {
+			t.Fatalf("size %d: %v, %v", size, sendErr, recvErr)
+		}
+		check(t, filepath.Join(dst, "f.bin"), want)
+		if got := list(t, dst); got != "f.bin" {
+			t.Fatalf("left behind: %s", got)
 		}
 	}
 }
 
-func setupTestSessions(t *testing.T) (*rendezvous.Session, *rendezvous.Session, context.CancelFunc) {
-	mockRelay := newMockRelay()
-	ts := httptest.NewServer(mockRelay)
-
-	relayURL := "ws" + strings.TrimPrefix(ts.URL, "http")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-
-	senderSess, code, err := rendezvous.NewSenderSession(ctx, relayURL, rendezvous.DefaultAppID, 2)
+func TestStdout(t *testing.T) {
+	var got bytes.Buffer
+	opts := receiveOptions("")
+	opts.Stdout = &got
+	src, err := Spool(strings.NewReader("from a pipe"), "stdin")
 	if err != nil {
-		t.Fatalf("NewSenderSession failed: %v", err)
+		t.Fatal(err)
 	}
-
-	receiverSess, err := rendezvous.NewReceiverSession(ctx, relayURL, rendezvous.DefaultAppID, code)
-	if err != nil {
-		t.Fatalf("NewReceiverSession failed: %v", err)
+	defer src.Close()
+	sendErr, recvErr := exchange(t, func(ctx context.Context, s *rendezvous.Session) error {
+		return Send(ctx, s, src, SendOptions{Transit: loopback, Status: io.Discard})
+	}, opts)
+	if sendErr != nil || recvErr != nil || got.String() != "from a pipe" {
+		t.Fatalf("got %q; %v, %v", got.String(), sendErr, recvErr)
 	}
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	var sErr, rErr error
-	go func() {
-		defer wg.Done()
-		_, _, sErr = senderSess.EstablishKey(ctx)
-	}()
-	go func() {
-		defer wg.Done()
-		_, _, rErr = receiverSess.EstablishKey(ctx)
-	}()
-	wg.Wait()
-
-	if sErr != nil {
-		t.Fatalf("sender EstablishKey failed: %v", sErr)
-	}
-	if rErr != nil {
-		t.Fatalf("receiver EstablishKey failed: %v", rErr)
-	}
-
-	cleanup := func() {
-		cancel()
-		ts.Close()
-	}
-	return senderSess, receiverSess, cleanup
 }
 
-func TestTextTransfer(t *testing.T) {
-	senderSess, receiverSess, cleanup := setupTestSessions(t)
-	defer cleanup()
+// TestPeerCannotChooseThePath: the peer's file name used to be the path to
+// write to, "../" and all.
+func TestPeerCannotChooseThePath(t *testing.T) {
+	for _, tc := range []struct{ offered, stored string }{
+		{"../escape", "escape"},
+		{"/etc/escape", "escape"},
+		{"a/b/../../../../escape", "escape"},
+		{"..", ""},
+		{"../..", ""},
+		{".", ""},
+		{"/", ""},
+		{"", ""},
+		{"new\nline", ""},
+		{"nul\x00byte", ""},
+		{strings.Repeat("x", 256), ""},
+	} {
+		parent := t.TempDir()
+		dst := filepath.Join(parent, "dst")
+		write(t, filepath.Join(dst, "keep"), "keep")
+		sendErr, recvErr := exchange(t, fileOf(tc.offered, []byte("evil")), receiveOptions(dst))
+		want := "keep"
+		if tc.stored != "" {
+			want = tc.stored + " keep"
+		} else if sendErr == nil || !errors.Is(recvErr, ErrRejected) {
+			t.Errorf("%q: %v, %v", tc.offered, sendErr, recvErr)
+		}
+		if got := list(t, dst); got != want {
+			t.Errorf("%q: stored %q, want %q", tc.offered, got, want)
+		}
+		if got := list(t, parent); got != "dst" {
+			t.Errorf("%q escaped: %q", tc.offered, got)
+		}
+	}
+	t.Run("directory", func(t *testing.T) {
+		parent := t.TempDir()
+		dst := filepath.Join(parent, "dst")
+		os.Mkdir(dst, 0o755)
+		exchange(t, sendOffer(offer{Directory: &directoryOffer{Mode: zipMode, Dirname: "../../evil", Zipsize: int64(len(zipOf(t))), Numbytes: 0}}, zipOf(t)), receiveOptions(dst))
+		if got := list(t, parent) + " / " + list(t, dst); got != "dst / evil" {
+			t.Errorf("got %q", got)
+		}
+	})
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	testText := "Hello, Magic Wormhole from Go!"
-	var stdoutBuf bytes.Buffer
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	var sendErr, recvErr error
-
-	go func() {
-		defer wg.Done()
-		sendErr = transfer.SendText(ctx, senderSess, testText)
-	}()
-
-	go func() {
-		defer wg.Done()
-		recvErr = transfer.Receive(ctx, receiverSess, transfer.ReceiveOptions{
-			Stdout: &stdoutBuf,
+func TestExistingFiles(t *testing.T) {
+	yes := func(context.Context, string, bool) (bool, error) { return true, nil }
+	no := func(context.Context, string, bool) (bool, error) { return false, nil }
+	tests := []struct {
+		name    string
+		output  func(dir string) string
+		accept  bool
+		confirm func(context.Context, string, bool) (bool, error)
+		want    string
+	}{
+		{"accepting doesn't replace what the peer names", func(d string) string { return d }, true, nil, "old"},
+		{"naming the file does", func(d string) string { return filepath.Join(d, "f") }, true, nil, "new"},
+		{"saying yes does", func(d string) string { return d }, false, yes, "new"},
+		{"saying no doesn't", func(d string) string { return d }, false, no, "old"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write(t, filepath.Join(dir, "f"), "old")
+			opts := receiveOptions(tt.output(dir))
+			opts.Accept, opts.Confirm = tt.accept, tt.confirm
+			sendErr, recvErr := exchange(t, fileOf("f", []byte("new")), opts)
+			if (tt.want == "new") != (sendErr == nil && recvErr == nil) {
+				t.Errorf("errors: %v, %v", sendErr, recvErr)
+			}
+			check(t, filepath.Join(dir, "f"), tt.want)
+			if got := list(t, dir); got != "f" {
+				t.Errorf("left behind: %s", got)
+			}
 		})
-	}()
-
-	wg.Wait()
-
-	if sendErr != nil {
-		t.Fatalf("SendText failed: %v", sendErr)
 	}
-	if recvErr != nil {
-		t.Fatalf("Receive failed: %v", recvErr)
-	}
+	t.Run("a link is not followed", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, filepath.Join(dir, "target"), "old")
+		if err := os.Symlink("target", filepath.Join(dir, "f")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := exchange(t, fileOf("f", []byte("new")), receiveOptions(filepath.Join(dir, "f"))); err == nil {
+			t.Error("replaced a link")
+		}
+		check(t, filepath.Join(dir, "target"), "old")
+	})
+	t.Run("temporary names don't clash", func(t *testing.T) {
+		// "f.tmp" used to be overwritten and then renamed.
+		dir := t.TempDir()
+		write(t, filepath.Join(dir, "f.tmp"), "mine")
+		if _, err := exchange(t, fileOf("f", []byte("new")), receiveOptions(dir)); err != nil {
+			t.Error(err)
+		}
+		check(t, filepath.Join(dir, "f.tmp"), "mine")
+	})
+}
 
-	if strings.TrimSpace(stdoutBuf.String()) != testText {
-		t.Fatalf("received text mismatch: got %q, want %q", stdoutBuf.String(), testText)
+// TestAsksFirst: files that didn't exist yet used to be written unasked.
+func TestAsksFirst(t *testing.T) {
+	dir := t.TempDir()
+	var asked string
+	opts := receiveOptions(dir)
+	opts.Accept = false
+	opts.Confirm = func(_ context.Context, q string, _ bool) (bool, error) { asked = q; return false, nil }
+	sendErr, recvErr := exchange(t, fileOf("\x1b[2Jf\u202egpj.exe", []byte("x")), opts)
+	if !errors.Is(recvErr, ErrRejected) || list(t, dir) != "" {
+		t.Fatalf("%v, stored %q", recvErr, list(t, dir))
+	}
+	// The sender hears about it. It used to wait forever.
+	if sendErr == nil || !strings.Contains(sendErr.Error(), "transfer rejected") {
+		t.Fatalf("sender: %v", sendErr)
+	}
+	opts.Confirm = func(_ context.Context, q string, _ bool) (bool, error) { asked = q; return false, nil }
+	exchange(t, fileOf("f\u202egpj.exe", []byte("x")), opts)
+	if !strings.Contains(asked, `f\u202egpj.exe`) {
+		t.Fatalf("question = %q", asked)
 	}
 }
 
-func TestFileTransfer(t *testing.T) {
-	senderSess, receiverSess, cleanup := setupTestSessions(t)
-	defer cleanup()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	tmpDir := t.TempDir()
-	srcPath := filepath.Join(tmpDir, "testfile.txt")
-	testContent := []byte("This is sample binary file payload transferred through pure Go wormhole!")
-	if err := os.WriteFile(srcPath, testContent, 0644); err != nil {
-		t.Fatalf("writing testfile: %v", err)
-	}
-
-	destPath := filepath.Join(tmpDir, "received.txt")
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	var sendErr, recvErr error
-
-	go func() {
-		defer wg.Done()
-		sendErr = transfer.SendFile(ctx, senderSess, "", srcPath, nil)
-	}()
-
-	go func() {
-		defer wg.Done()
-		recvErr = transfer.Receive(ctx, receiverSess, transfer.ReceiveOptions{
-			OutputOverride: destPath,
-			AcceptFile:     true,
+func TestBadOffers(t *testing.T) {
+	for name, off := range map[string]offer{
+		"nothing":        {},
+		"negative size":  {File: &fileOffer{Filename: "f", Filesize: -1}},
+		"unknown mode":   {Directory: &directoryOffer{Mode: "tarfile", Dirname: "d"}},
+		"negative bytes": {Directory: &directoryOffer{Mode: zipMode, Dirname: "d", Numbytes: -1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			sendErr, recvErr := exchange(t, sendOffer(off, nil), receiveOptions(dir))
+			if sendErr == nil || recvErr == nil || list(t, dir) != "" {
+				t.Fatalf("%v, %v, stored %q", sendErr, recvErr, list(t, dir))
+			}
 		})
-	}()
-
-	wg.Wait()
-
-	if sendErr != nil {
-		t.Fatalf("SendFile failed: %v", sendErr)
-	}
-	if recvErr != nil {
-		t.Fatalf("Receive failed: %v", recvErr)
-	}
-
-	receivedContent, err := os.ReadFile(destPath)
-	if err != nil {
-		t.Fatalf("reading received file: %v", err)
-	}
-	if !bytes.Equal(receivedContent, testContent) {
-		t.Fatalf("received file content mismatch: %s != %s", receivedContent, testContent)
 	}
 }
 
-func TestDirectoryTransfer(t *testing.T) {
-	senderSess, receiverSess, cleanup := setupTestSessions(t)
-	defer cleanup()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	tmpDir := t.TempDir()
-	srcDir := filepath.Join(tmpDir, "sample_dir")
-	if err := os.MkdirAll(filepath.Join(srcDir, "sub"), 0755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(srcDir, "file1.txt"), []byte("content 1"), 0644); err != nil {
-		t.Fatalf("write file1: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(srcDir, "sub", "file2.txt"), []byte("content 2"), 0644); err != nil {
-		t.Fatalf("write file2: %v", err)
-	}
-
-	destDir := filepath.Join(tmpDir, "received_dir")
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	var sendErr, recvErr error
-
-	go func() {
-		defer wg.Done()
-		sendErr = transfer.SendDirectory(ctx, senderSess, "", srcDir, nil)
-	}()
-
-	go func() {
-		defer wg.Done()
-		recvErr = transfer.Receive(ctx, receiverSess, transfer.ReceiveOptions{
-			OutputOverride: destDir,
-			AcceptFile:     true,
+func TestSizeMismatch(t *testing.T) {
+	for name, claimed := range map[string]int64{"sends less": 100, "sends more": 2} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			sender := sendOffer(offer{File: &fileOffer{Filename: "f", Filesize: claimed}}, []byte("contents"))
+			sendErr, recvErr := exchange(t, func(ctx context.Context, s *rendezvous.Session) error {
+				ctx, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				return sender(ctx, s)
+			}, receiveOptions(dir))
+			if sendErr == nil || recvErr == nil || list(t, dir) != "" {
+				t.Fatalf("%v, %v, stored %q", sendErr, recvErr, list(t, dir))
+			}
 		})
-	}()
-
-	wg.Wait()
-
-	if sendErr != nil {
-		t.Fatalf("SendDirectory failed: %v", sendErr)
-	}
-	if recvErr != nil {
-		t.Fatalf("Receive directory failed: %v", recvErr)
-	}
-
-	c1, err := os.ReadFile(filepath.Join(destDir, "file1.txt"))
-	if err != nil || string(c1) != "content 1" {
-		t.Fatalf("file1 content mismatch or missing: %v, %s", err, c1)
-	}
-
-	c2, err := os.ReadFile(filepath.Join(destDir, "sub", "file2.txt"))
-	if err != nil || string(c2) != "content 2" {
-		t.Fatalf("file2 content mismatch or missing: %v, %s", err, c2)
 	}
 }
 
-func TestArchiveZipSlip(t *testing.T) {
-	// Verify that relative paths escaping root are rejected
-	badTar := new(bytes.Buffer)
-	err := transfer.UnpackDirectoryTar(badTar, t.TempDir())
-	if err != nil {
-		t.Fatalf("empty tar failed: %v", err)
-	}
-}
-
-func TestFileTransferResume(t *testing.T) {
-	mockRelay := newMockRelay()
-	server := httptest.NewServer(mockRelay)
-	defer server.Close()
-
-	relayURL := "ws" + strings.TrimPrefix(server.URL, "http")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	senderSess, code, err := rendezvous.NewSenderSession(ctx, relayURL, "test/transfer", 2)
-	if err != nil {
-		t.Fatalf("NewSenderSession failed: %v", err)
-	}
-	defer senderSess.Close(context.Background(), "happy")
-
-	receiverSess, err := rendezvous.NewReceiverSession(ctx, relayURL, "test/transfer", code)
-	if err != nil {
-		t.Fatalf("NewReceiverSession failed: %v", err)
-	}
-	defer receiverSess.Close(context.Background(), "happy")
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, _, _ = senderSess.EstablishKey(ctx)
-	}()
-	go func() {
-		defer wg.Done()
-		_, _, _ = receiverSess.EstablishKey(ctx)
-	}()
-	wg.Wait()
-
-	// Source file: 10,000 bytes
-	srcDir := t.TempDir()
-	srcFile := filepath.Join(srcDir, "source.bin")
-	data := make([]byte, 10000)
-	for i := range data {
-		data[i] = byte(i % 251)
-	}
-	if err := os.WriteFile(srcFile, data, 0644); err != nil {
-		t.Fatalf("WriteFile failed: %v", err)
-	}
-
-	// Dest file: pre-populated with first 4,000 bytes
-	destDir := t.TempDir()
-	destFile := filepath.Join(destDir, "source.bin")
-	if err := os.WriteFile(destFile, data[:4000], 0644); err != nil {
-		t.Fatalf("pre-populating destFile failed: %v", err)
-	}
-
-	wg.Add(2)
-	var sendErr, recvErr error
-
-	go func() {
-		defer wg.Done()
-		sendErr = transfer.SendFile(ctx, senderSess, "", srcFile, nil)
-	}()
-
-	go func() {
-		defer wg.Done()
-		recvErr = transfer.Receive(ctx, receiverSess, transfer.ReceiveOptions{
-			OutputOverride: destFile,
-			AcceptFile:     true,
-			Resume:         true,
-		})
-	}()
-
-	wg.Wait()
-
-	if sendErr != nil {
-		t.Fatalf("SendFile with resume failed: %v", sendErr)
-	}
-	if recvErr != nil {
-		t.Fatalf("Receive with resume failed: %v", recvErr)
-	}
-
-	result, err := os.ReadFile(destFile)
-	if err != nil {
-		t.Fatalf("reading resumed file: %v", err)
-	}
-	if len(result) != len(data) {
-		t.Fatalf("expected %d bytes, got %d", len(data), len(result))
-	}
-	if !bytes.Equal(result, data) {
-		t.Fatalf("resumed file contents mismatch")
+// TestCancelMidTransfer: Ctrl+C used to do nothing once the data was flowing.
+func TestCancelMidTransfer(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(testContext(t))
+	a, b := newSessions(t, ctx)
+	go sendOffer(offer{File: &fileOffer{Filename: "f", Filesize: 1 << 30, Resumable: true}}, []byte("stalled"))(ctx, a)
+	time.AfterFunc(300*time.Millisecond, cancel)
+	if err := Receive(ctx, b, receiveOptions(dir)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Receive = %v", err)
 	}
 }

@@ -1,19 +1,23 @@
+// Package transit connects two clients that share a key, directly or through a
+// relay, and gives them an encrypted connection.
 package transit
 
 import (
-	"bytes"
 	"context"
+	"crypto/hkdf"
 	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
 	"time"
-
-	"golang.org/x/crypto/hkdf"
 )
 
+// Role decides which half of the handshake a side speaks. The sender picks the
+// connection to use.
 type Role string
 
 const (
@@ -21,380 +25,261 @@ const (
 	RoleReceiver Role = "receiver"
 )
 
-// Transit coordinates direct and relay connection negotiation.
-type Transit struct {
-	role       Role
-	transitKey []byte
-	side       string
-	relayAddr  string
+const (
+	connectTimeout   = 60 * time.Second // to get any connection
+	handshakeTimeout = 15 * time.Second // on one direct connection
+	relayDelay       = 2 * time.Second  // head start for direct connections
+)
 
-	listener     net.Listener
-	listenerPort int
-
-	senderToken   []byte
-	receiverToken []byte
-	relayToken    []byte
-
-	senderRecordKey   []byte
-	receiverRecordKey []byte
-
-	ourDirectHints []DirectTCPHint
-	peerHints      []any
-
-	mu          sync.Mutex
-	hasWinner   bool
-	winningConn net.Conn
+// Options says how to reach the peer. The zero value uses the public relay and
+// listens on every interface, as the reference client does.
+type Options struct {
+	Relay string
+	// Listen is the address for direct connections from the peer.
+	Listen string
 }
 
-// NewTransit creates a new Transit instance.
-func NewTransit(role Role, transitKey []byte, side string, relayAddr string) (*Transit, error) {
-	if len(transitKey) != 32 {
-		return nil, errors.New("transit: key must be 32 bytes")
+// Transit negotiates one connection.
+type Transit struct {
+	role  Role
+	side  string
+	relay hint
+	key   []byte
+
+	listener net.Listener
+	direct   []hint // where the peer can reach our listener
+	peer     []hint
+
+	mu     sync.Mutex
+	chosen bool // the sender has told the peer which connection to use
+}
+
+// New starts listening for the peer. The caller must Close the result.
+func New(role Role, key []byte, side string, opts Options) (*Transit, error) {
+	if len(key) != keySize {
+		return nil, fmt.Errorf("transit: key must be %d bytes, got %d", keySize, len(key))
 	}
-	if relayAddr == "" {
-		relayAddr = DefaultTransitRelay
+	if opts.Relay == "" {
+		opts.Relay = DefaultRelay
+	}
+	if opts.Listen == "" {
+		opts.Listen = ":0"
+	}
+	relay, err := parseRelay(opts.Relay)
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", opts.Listen)
+	if err != nil {
+		return nil, fmt.Errorf("listening for direct connections: %w", err)
 	}
 
-	t := &Transit{
-		role:       role,
-		transitKey: bytes.Clone(transitKey),
-		side:       side,
-		relayAddr:  relayAddr,
+	addr := ln.Addr().(*net.TCPAddr)
+	hosts := []string{addr.IP.String()}
+	if addr.IP.IsUnspecified() {
+		hosts = localAddresses()
 	}
-
-	// Derive secondary keys
-	t.senderToken = hkdfDerive(t.transitKey, []byte("transit_sender"), 32)
-	t.receiverToken = hkdfDerive(t.transitKey, []byte("transit_receiver"), 32)
-	t.relayToken = hkdfDerive(t.transitKey, []byte("transit_relay_token"), 32)
-
-	t.senderRecordKey = hkdfDerive(t.transitKey, []byte("transit_record_sender_key"), 32)
-	t.receiverRecordKey = hkdfDerive(t.transitKey, []byte("transit_record_receiver_key"), 32)
-
+	t := &Transit{role: role, side: side, relay: relay, key: key, listener: ln}
+	for _, h := range hosts {
+		t.direct = append(t.direct, hint{Type: typeDirect, Hostname: h, Port: addr.Port})
+	}
 	return t, nil
 }
 
-func hkdfDerive(secret, info []byte, length int) []byte {
-	h := hkdf.New(sha256.New, secret, nil, info)
-	out := make([]byte, length)
-	_, _ = io.ReadFull(h, out)
-	return out
+// Close stops listening. It leaves an established connection alone.
+func (t *Transit) Close() {
+	_ = t.listener.Close()
 }
 
-// StartListener starts listening for inbound direct connections on an ephemeral port.
-func (t *Transit) StartListener() error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	l, err := net.Listen("tcp", ":0")
-	if err != nil {
-		return fmt.Errorf("starting transit direct listener: %w", err)
+// Hints returns what the peer needs to reach us.
+func (t *Transit) Hints() Hints {
+	msg := Hints{Abilities: []ability{{typeDirect}, {typeRelay}}}
+	for _, h := range append(t.direct, hint{Type: typeRelay, Hints: []hint{t.relay}}) {
+		raw, err := json.Marshal(h)
+		if err != nil {
+			panic(err) // strings and finite numbers always encode
+		}
+		msg.Hints = append(msg.Hints, raw)
 	}
-	t.listener = l
-	t.listenerPort = l.Addr().(*net.TCPAddr).Port
-
-	addrs := GetLocalAddresses()
-	for _, ip := range addrs {
-		t.ourDirectHints = append(t.ourDirectHints, DirectTCPHint{
-			Type:     "direct-tcp-v1",
-			Hostname: ip,
-			Port:     t.listenerPort,
-			Priority: 0.0,
-		})
-	}
-	return nil
+	return msg
 }
 
-// CloseListener stops the local TCP listener if active.
-func (t *Transit) CloseListener() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.listener != nil {
-		_ = t.listener.Close()
-		t.listener = nil
+// AddPeerHints records where the peer can be reached. Hints we don't
+// understand are skipped.
+func (t *Transit) AddPeerHints(msg Hints) {
+	for _, raw := range msg.Hints {
+		var h hint
+		if json.Unmarshal(raw, &h) == nil && len(t.peer) < maxHints {
+			t.peer = append(t.peer, h)
+		}
 	}
 }
 
-// GetConnectionHints returns our abilities and hints dictionary to send across the Wormhole.
-func (t *Transit) GetConnectionHints() TransitMsg {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	var hints []any
-	for _, dh := range t.ourDirectHints {
-		hints = append(hints, dh)
-	}
-
-	// Add relay hint
-	host, port, err := ParseTransitRelay(t.relayAddr)
-	if err == nil {
-		hints = append(hints, RelayV1Hint{
-			Type: "relay-v1",
-			Hints: []DirectTCPHint{
-				{
-					Type:     "direct-tcp-v1",
-					Hostname: host,
-					Port:     port,
-					Priority: 0.0,
-				},
-			},
-		})
-	}
-
-	return TransitMsg{
-		Abilities: StandardAbilities(),
-		Hints:     hints,
-	}
-}
-
-// AddPeerHints saves the peer's hints received over the Wormhole channel.
-func (t *Transit) AddPeerHints(hints []any) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.peerHints = append(t.peerHints, hints...)
-}
-
-// Connect attempts direct and relay connections concurrently, returning the winning RecordPipe.
+// Connect tries every route at once and returns the first connection on which
+// both sides proved they know the key.
 func (t *Transit) Connect(ctx context.Context) (*RecordPipe, error) {
-	ctx, cancel := context.WithCancel(ctx)
+	defer t.Close()
+	ctx, cancel := context.WithTimeoutCause(ctx, connectTimeout,
+		errors.New("could not reach the other side, directly or through the relay"))
 	defer cancel()
 
-	defer t.CloseListener()
-
-	winnerChan := make(chan net.Conn, 1)
-	errChan := make(chan error, 16)
-	var activeRoutines sync.WaitGroup
-
-	// 1. Inbound listener acceptor
-	t.mu.Lock()
-	l := t.listener
-	t.mu.Unlock()
-
-	if l != nil {
-		activeRoutines.Add(1)
-		go func() {
-			defer activeRoutines.Done()
-			for {
-				conn, err := l.Accept()
-				if err != nil {
-					return
-				}
-				activeRoutines.Add(1)
-				go func(c net.Conn) {
-					defer activeRoutines.Done()
-					t.negotiateCandidate(ctx, c, false, winnerChan, errChan)
-				}(conn)
-			}
-		}()
-	}
-
-	// 2. Parse peer direct hints and relay hints
-	var directEndpoints []string
-	var relayEndpoints []string
-
-	t.mu.Lock()
-	for _, h := range t.peerHints {
-		switch v := h.(type) {
-		case DirectTCPHint:
-			if v.Hostname != "" && v.Port > 0 {
-				directEndpoints = append(directEndpoints, net.JoinHostPort(v.Hostname, fmt.Sprintf("%d", v.Port)))
-			}
-		case RelayV1Hint:
-			for _, sh := range v.Hints {
-				if sh.Hostname != "" && sh.Port > 0 {
-					relayEndpoints = append(relayEndpoints, net.JoinHostPort(sh.Hostname, fmt.Sprintf("%d", sh.Port)))
-				}
-			}
-		case map[string]any:
-			hType, _ := v["type"].(string)
-			if hType == "direct-tcp-v1" {
-				host, _ := v["hostname"].(string)
-				var port int
-				if p, ok := v["port"].(float64); ok {
-					port = int(p)
-				} else if p, ok := v["port"].(int); ok {
-					port = p
-				}
-				if host != "" && port > 0 {
-					directEndpoints = append(directEndpoints, net.JoinHostPort(host, fmt.Sprintf("%d", port)))
-				}
-			} else if hType == "relay-v1" {
-				if subHints, ok := v["hints"].([]any); ok {
-					for _, sh := range subHints {
-						if sm, ok := sh.(map[string]any); ok {
-							host, _ := sm["hostname"].(string)
-							var port int
-							if p, ok := sm["port"].(float64); ok {
-								port = int(p)
-							} else if p, ok := sm["port"].(int); ok {
-								port = p
-							}
-							if host != "" && port > 0 {
-								relayEndpoints = append(relayEndpoints, net.JoinHostPort(host, fmt.Sprintf("%d", port)))
-							}
-						}
-					}
-				}
-			}
+	// Losing candidates see ctx end and close their own connections.
+	winner := make(chan net.Conn)
+	try := func(conn net.Conn, relayed bool) {
+		if err := t.negotiate(ctx, conn, relayed); err != nil {
+			conn.Close()
+			return
+		}
+		select {
+		case winner <- conn:
+		case <-ctx.Done():
+			conn.Close()
 		}
 	}
-	// Fallback: also try locally configured relay
-	if len(relayEndpoints) == 0 && t.relayAddr != "" {
-		host, port, err := ParseTransitRelay(t.relayAddr)
-		if err == nil {
-			relayEndpoints = append(relayEndpoints, net.JoinHostPort(host, fmt.Sprintf("%d", port)))
+	dial := func(addr string, relayed bool, delay time.Duration) {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return
+		}
+		var d net.Dialer
+		if conn, err := d.DialContext(ctx, "tcp", addr); err == nil {
+			try(conn, relayed)
 		}
 	}
-	t.mu.Unlock()
 
-	// 3. Launch direct outbound contenders
-	for _, endpoint := range directEndpoints {
-		activeRoutines.Add(1)
-		go func(target string) {
-			defer activeRoutines.Done()
-			var d net.Dialer
-			conn, err := d.DialContext(ctx, "tcp", target)
+	go func() {
+		for {
+			conn, err := t.listener.Accept()
 			if err != nil {
 				return
 			}
-			t.negotiateCandidate(ctx, conn, false, winnerChan, errChan)
-		}(endpoint)
-	}
-
-	// 4. Launch relay outbound contenders (delayed if direct hints exist)
-	relayDelay := time.Duration(0)
-	if len(directEndpoints) > 0 {
-		relayDelay = 2 * time.Second
-	}
-
-	for _, endpoint := range relayEndpoints {
-		activeRoutines.Add(1)
-		go func(target string) {
-			defer activeRoutines.Done()
-			select {
-			case <-time.After(relayDelay):
-			case <-ctx.Done():
-				return
-			}
-			var d net.Dialer
-			conn, err := d.DialContext(ctx, "tcp", target)
-			if err != nil {
-				return
-			}
-			t.negotiateCandidate(ctx, conn, true, winnerChan, errChan)
-		}(endpoint)
-	}
-
-	select {
-	case winningConn := <-winnerChan:
-		cancel() // cancel contenders
-		var sendKey, receiveKey []byte
-		if t.role == RoleSender {
-			sendKey = t.senderRecordKey
-			receiveKey = t.receiverRecordKey
-		} else {
-			sendKey = t.receiverRecordKey
-			receiveKey = t.senderRecordKey
-		}
-		return NewRecordPipe(winningConn, sendKey, receiveKey)
-
-	case <-time.After(30 * time.Second):
-		return nil, errors.New("transit: connection timed out (no direct or relay connection succeeded)")
-
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func (t *Transit) negotiateCandidate(ctx context.Context, conn net.Conn, isRelay bool, winnerChan chan net.Conn, errChan chan error) {
-	defer func() {
-		t.mu.Lock()
-		isWinner := (t.winningConn == conn)
-		t.mu.Unlock()
-		if !isWinner {
-			_ = conn.Close()
+			go try(conn, false)
 		}
 	}()
 
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-
-	// Step 1: Relay handshake if relay
-	if isRelay {
-		relayHandshake := fmt.Sprintf("please relay %x for side %s\n", t.relayToken, t.side)
-		if _, err := io.WriteString(conn, relayHandshake); err != nil {
-			return
-		}
-		var okBuf [3]byte
-		if _, err := io.ReadFull(conn, okBuf[:]); err != nil || string(okBuf[:]) != "ok\n" {
-			return
-		}
+	direct, relays := t.routes()
+	for _, addr := range direct {
+		go dial(addr, false, 0)
+	}
+	delay := relayDelay
+	if len(direct) == 0 {
+		delay = 0
+	}
+	for _, addr := range relays {
+		go dial(addr, true, delay)
 	}
 
-	// Step 2: Sender / Receiver handshake
-	senderHandshake := fmt.Sprintf("transit sender %x ready\n\n", t.senderToken)
-	receiverHandshake := fmt.Sprintf("transit receiver %x ready\n\n", t.receiverToken)
-
-	if t.role == RoleSender {
-		// Sender sends senderHandshake
-		if _, err := io.WriteString(conn, senderHandshake); err != nil {
-			return
+	select {
+	case conn := <-winner:
+		send, receive := "transit_record_sender_key", "transit_record_receiver_key"
+		if t.role == RoleReceiver {
+			send, receive = receive, send
 		}
-		// Expect receiverHandshake
-		expected := []byte(receiverHandshake)
-		received := make([]byte, len(expected))
-		if _, err := io.ReadFull(conn, received); err != nil || !bytes.Equal(received, expected) {
-			return
+		return newRecordPipe(conn, t.derive(send), t.derive(receive)), nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
+}
+
+// routes returns the addresses to dial. Both sides try both relays, because
+// that is the only way to meet if they were configured differently.
+func (t *Transit) routes() (direct, relays []string) {
+	seen := map[string]bool{t.relay.addr(): true}
+	relays = []string{t.relay.addr()}
+	for _, h := range t.peer {
+		if h.usable() {
+			direct = append(direct, h.addr())
 		}
-
-		// First to reach here wins!
-		t.mu.Lock()
-		if !t.hasWinner {
-			t.hasWinner = true
-			t.winningConn = conn
-			t.mu.Unlock()
-
-			// Send "go\n"
-			if _, err := io.WriteString(conn, "go\n"); err != nil {
-				return
-			}
-			_ = conn.SetDeadline(time.Time{}) // Clear deadline for payload transfer
-			select {
-			case winnerChan <- conn:
-			default:
-			}
-		} else {
-			t.mu.Unlock()
-			_, _ = io.WriteString(conn, "nevermind\n")
+		if h.Type != typeRelay {
+			continue
 		}
-
-	} else {
-		// Receiver sends receiverHandshake
-		if _, err := io.WriteString(conn, receiverHandshake); err != nil {
-			return
-		}
-		// Expect senderHandshake
-		expected := []byte(senderHandshake)
-		received := make([]byte, len(expected))
-		if _, err := io.ReadFull(conn, received); err != nil || !bytes.Equal(received, expected) {
-			return
-		}
-
-		// Read decision from sender: "go\n"
-		var goBuf [3]byte
-		if _, err := io.ReadFull(conn, goBuf[:]); err != nil || string(goBuf[:]) != "go\n" {
-			return
-		}
-
-		t.mu.Lock()
-		if !t.hasWinner {
-			t.hasWinner = true
-			t.winningConn = conn
-			t.mu.Unlock()
-
-			_ = conn.SetDeadline(time.Time{}) // Clear deadline for payload transfer
-			select {
-			case winnerChan <- conn:
-			default:
+		for _, r := range h.Hints {
+			if r.usable() && !seen[r.addr()] && len(relays) < maxHints {
+				seen[r.addr()] = true
+				relays = append(relays, r.addr())
 			}
 		}
 	}
+	return direct, relays
+}
+
+func (t *Transit) derive(purpose string) []byte {
+	key, err := hkdf.Key(sha256.New, t.key, nil, purpose, keySize)
+	if err != nil {
+		panic(err) // only possible for absurd lengths
+	}
+	return key
+}
+
+// negotiate runs the handshake on one connection. It returns nil if this is
+// the connection both sides will use.
+func (t *Transit) negotiate(ctx context.Context, conn net.Conn, relayed bool) error {
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+
+	if relayed {
+		// The relay says "ok" once the peer is there too, which can take as
+		// long as ctx allows.
+		if _, err := fmt.Fprintf(conn, "please relay %x for side %s\n", t.derive("transit_relay_token"), t.side); err != nil {
+			return err
+		}
+		if err := expect(conn, "ok\n"); err != nil {
+			return err
+		}
+	}
+	if err := conn.SetDeadline(time.Now().Add(handshakeTimeout)); err != nil {
+		return err
+	}
+
+	ours := fmt.Sprintf("transit sender %x ready\n\n", t.derive("transit_sender"))
+	theirs := fmt.Sprintf("transit receiver %x ready\n\n", t.derive("transit_receiver"))
+	if t.role == RoleReceiver {
+		ours, theirs = theirs, ours
+	}
+	if _, err := io.WriteString(conn, ours); err != nil {
+		return err
+	}
+	if err := expect(conn, theirs); err != nil {
+		return err
+	}
+
+	if t.role == RoleReceiver {
+		if err := expect(conn, "go\n"); err != nil {
+			return err
+		}
+	} else if err := t.choose(conn); err != nil {
+		return err
+	}
+
+	if !stop() {
+		return ctx.Err()
+	}
+	return conn.SetDeadline(time.Time{})
+}
+
+// choose tells the peer to use conn, unless it was already told to use another.
+func (t *Transit) choose(conn net.Conn) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.chosen {
+		_, _ = io.WriteString(conn, "nevermind\n")
+		return errors.New("another connection was faster")
+	}
+	if _, err := io.WriteString(conn, "go\n"); err != nil {
+		return err
+	}
+	t.chosen = true
+	return nil
+}
+
+func expect(r io.Reader, want string) error {
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(r, got); err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare(got, []byte(want)) != 1 {
+		return errors.New("unexpected handshake")
+	}
+	return nil
 }

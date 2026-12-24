@@ -26,17 +26,7 @@ package rendezvous
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-import (
-	"crypto/rand"
-	"errors"
-	"fmt"
-	"hash/fnv"
-	"io"
-	"strconv"
-	"strings"
-)
-
-var EvenWords = [256]string{
+var evenWords = [256]string{
 	"aardvark",
 	"absurd",
 	"accrue",
@@ -295,7 +285,7 @@ var EvenWords = [256]string{
 	"zulu",
 }
 
-var OddWords = [256]string{
+var oddWords = [256]string{
 	"adroitness",
 	"adviser",
 	"aftermath",
@@ -552,81 +542,4 @@ var OddWords = [256]string{
 	"wyoming",
 	"yesteryear",
 	"yucatan",
-}
-
-// ChooseWords generates length random words alternating between OddWords and EvenWords,
-// matching the python-spake2 PGPWordList implementation.
-func ChooseWords(length int) (string, error) {
-	if length <= 0 {
-		return "", errors.New("word length must be positive")
-	}
-	buf := make([]byte, length)
-	if _, err := io.ReadFull(rand.Reader, buf); err != nil {
-		return "", fmt.Errorf("generating random words: %w", err)
-	}
-
-	words := make([]string, length)
-	for i := 0; i < length; i++ {
-		b := buf[i]
-		if i%2 == 0 {
-			words[i] = OddWords[b]
-		} else {
-			words[i] = EvenWords[b]
-		}
-	}
-	return strings.Join(words, "-"), nil
-}
-
-// GenerateCode combines a nameplate with chosen words.
-func GenerateCode(nameplate string, numWords int) (string, error) {
-	words, err := ChooseWords(numWords)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%s-%s", nameplate, words), nil
-}
-
-// ParseCode parses a wormhole code into its nameplate and code components.
-// It supports standard codes (<number>-<words>), zero-mode codes ("0-"),
-// numeric codes ("42"), and arbitrary custom strings (which are deterministically
-// mapped to numeric nameplates for mailbox relay compatibility).
-func ParseCode(code string) (nameplate string, password string, err error) {
-	code = strings.TrimSpace(code)
-	if code == "" {
-		return "", "", errors.New("wormhole code cannot be empty")
-	}
-
-	idx := strings.Index(code, "-")
-	if idx != -1 {
-		prefix := code[:idx]
-		isNum := true
-		for _, r := range prefix {
-			if r < '0' || r > '9' {
-				isNum = false
-				break
-			}
-		}
-		if isNum && len(prefix) > 0 {
-			return prefix, code, nil
-		}
-	}
-
-	// Check if entire code is digits
-	isNum := true
-	for _, r := range code {
-		if r < '0' || r > '9' {
-			isNum = false
-			break
-		}
-	}
-	if isNum {
-		return code, code, nil
-	}
-
-	// For arbitrary string codes, derive a deterministic numeric nameplate
-	// (Magic-wormhole mailbox relays require numeric digits for nameplates)
-	h := fnv.New32a()
-	h.Write([]byte(code))
-	num := (h.Sum32() % 9999) + 1
-	return strconv.Itoa(int(num)), code, nil
 }

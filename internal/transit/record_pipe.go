@@ -1,7 +1,6 @@
 package transit
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,101 +12,57 @@ import (
 	"golang.org/x/crypto/nacl/secretbox"
 )
 
-var (
-	ErrRecordTooLarge   = errors.New("transit: record exceeds maximum allowed size")
-	ErrBadNonce         = errors.New("transit: received out-of-order record nonce")
-	ErrDecryptionFailed = errors.New("transit: record authentication or decryption failed")
+const (
+	keySize   = 32
+	nonceSize = 24
+
+	maxRecord = 64 << 20 // what we accept
+	chunkSize = 64 << 10 // what Write sends at a time
 )
 
-// RecordPipe wraps a connected TCP net.Conn with encrypted record framing.
-// It implements net.Conn, allowing it to be used as a full-duplex encrypted transport.
+var (
+	ErrRecordTooLarge   = errors.New("transit: record is too large")
+	ErrBadNonce         = errors.New("transit: record is out of order")
+	ErrDecryptionFailed = errors.New("transit: record is corrupt or forged")
+)
+
+// RecordPipe is an encrypted connection to the peer. Each record is sealed with
+// NaCl secretbox under a key for its direction and a nonce that counts up, so
+// records can't be forged, reordered, replayed, dropped from the middle, or
+// reflected. It implements net.Conn on top of that.
+//
+// It can't tell a peer that hung up from someone cutting the connection, so
+// callers must know how much to expect or carry their own end marker.
 type RecordPipe struct {
 	conn net.Conn
 
-	sendKey    [32]byte
-	receiveKey [32]byte
+	sendMu    sync.Mutex
+	sendKey   [keySize]byte
+	sendNonce uint64
 
-	sendNonce    uint64
-	receiveNonce uint64
-
-	sendMu sync.Mutex
-	recvMu sync.Mutex
-
-	readBuf []byte
+	recvMu    sync.Mutex
+	recvKey   [keySize]byte
+	recvNonce uint64
+	unread    []byte // rest of a record that Read has started on
 }
 
-// NewRecordPipe creates a RecordPipe with designated send and receive keys.
-func NewRecordPipe(conn net.Conn, sendKey, receiveKey []byte) (*RecordPipe, error) {
-	if len(sendKey) != 32 || len(receiveKey) != 32 {
-		return nil, errors.New("transit: keys must be 32 bytes")
-	}
-	var sk, rk [32]byte
-	copy(sk[:], sendKey)
-	copy(rk[:], receiveKey)
-
-	return &RecordPipe{
-		conn:       conn,
-		sendKey:    sk,
-		receiveKey: rk,
-	}, nil
+func newRecordPipe(conn net.Conn, sendKey, recvKey []byte) *RecordPipe {
+	return &RecordPipe{conn: conn, sendKey: [keySize]byte(sendKey), recvKey: [keySize]byte(recvKey)}
 }
 
-// Close closes the underlying connection.
-func (rp *RecordPipe) Close() error {
-	return rp.conn.Close()
-}
+func (rp *RecordPipe) Close() error                       { return rp.conn.Close() }
+func (rp *RecordPipe) LocalAddr() net.Addr                { return rp.conn.LocalAddr() }
+func (rp *RecordPipe) RemoteAddr() net.Addr               { return rp.conn.RemoteAddr() }
+func (rp *RecordPipe) SetDeadline(t time.Time) error      { return rp.conn.SetDeadline(t) }
+func (rp *RecordPipe) SetReadDeadline(t time.Time) error  { return rp.conn.SetReadDeadline(t) }
+func (rp *RecordPipe) SetWriteDeadline(t time.Time) error { return rp.conn.SetWriteDeadline(t) }
 
-// LocalAddr returns the local network address.
-func (rp *RecordPipe) LocalAddr() net.Addr {
-	if rp.conn == nil {
-		return nil
-	}
-	return rp.conn.LocalAddr()
-}
-
-// RemoteAddr returns the remote network address.
-func (rp *RecordPipe) RemoteAddr() net.Addr {
-	if rp.conn == nil {
-		return nil
-	}
-	return rp.conn.RemoteAddr()
-}
-
-// SetDeadline sets read and write deadlines.
-func (rp *RecordPipe) SetDeadline(t time.Time) error {
-	return rp.conn.SetDeadline(t)
-}
-
-// SetReadDeadline sets read deadline.
-func (rp *RecordPipe) SetReadDeadline(t time.Time) error {
-	return rp.conn.SetReadDeadline(t)
-}
-
-// SetWriteDeadline sets write deadline.
-func (rp *RecordPipe) SetWriteDeadline(t time.Time) error {
-	return rp.conn.SetWriteDeadline(t)
-}
-
-// Describe returns a description of the connection endpoint.
-func (rp *RecordPipe) Describe() string {
-	if rp.conn == nil {
-		return "unconnected"
-	}
-	return rp.conn.RemoteAddr().String()
-}
-
-func formatNonce(n uint64) [24]byte {
-	var nonce [24]byte
-	// 24-byte big endian integer: last 8 bytes store uint64
-	binary.BigEndian.PutUint64(nonce[16:], n)
+func formatNonce(n uint64) (nonce [nonceSize]byte) {
+	binary.BigEndian.PutUint64(nonce[nonceSize-8:], n)
 	return nonce
 }
 
-func parseNonce(b []byte) uint64 {
-	return binary.BigEndian.Uint64(b[16:24])
-}
-
-// SendRecord encrypts and transmits a single record over the wire.
+// SendRecord encrypts and sends one record.
 func (rp *RecordPipe) SendRecord(plaintext []byte) error {
 	rp.sendMu.Lock()
 	defer rp.sendMu.Unlock()
@@ -115,174 +70,130 @@ func (rp *RecordPipe) SendRecord(plaintext []byte) error {
 	nonce := formatNonce(rp.sendNonce)
 	rp.sendNonce++
 
-	// Encrypt using NaCl secretbox: nonce (24 bytes) + box
-	box := secretbox.Seal(nil, plaintext, &nonce, &rp.sendKey)
-	encrypted := append(nonce[:], box...)
-
-	// Prefix 4-byte big-endian length
-	length := uint32(len(encrypted))
-	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], length)
-
-	if _, err := rp.conn.Write(lenBuf[:]); err != nil {
-		return fmt.Errorf("writing record length: %w", err)
+	const header = 4 + nonceSize
+	buf := make([]byte, header, header+len(plaintext)+secretbox.Overhead)
+	copy(buf[4:], nonce[:])
+	buf = secretbox.Seal(buf, plaintext, &nonce, &rp.sendKey)
+	binary.BigEndian.PutUint32(buf, uint32(len(buf)-4))
+	if _, err := rp.conn.Write(buf); err != nil {
+		return fmt.Errorf("sending record: %w", err)
 	}
-	if _, err := rp.conn.Write(encrypted); err != nil {
-		return fmt.Errorf("writing record body: %w", err)
-	}
-
 	return nil
 }
 
-// ReceiveRecord reads and decrypts the next sequential record.
+// ReceiveRecord reads and decrypts the next record. It returns io.EOF if the
+// connection ended between records.
 func (rp *RecordPipe) ReceiveRecord() ([]byte, error) {
 	rp.recvMu.Lock()
 	defer rp.recvMu.Unlock()
-
-	return rp.receiveRecordLocked()
+	return rp.receiveLocked()
 }
 
-func (rp *RecordPipe) receiveRecordLocked() ([]byte, error) {
+func (rp *RecordPipe) receiveLocked() ([]byte, error) {
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(rp.conn, lenBuf[:]); err != nil {
 		return nil, err
 	}
 	length := binary.BigEndian.Uint32(lenBuf[:])
-
-	// Max record size 4GiB, but practically cap memory allocation per record to 64MB
-	if length > 64*1024*1024 {
+	if length > maxRecord {
 		return nil, ErrRecordTooLarge
 	}
-	if length < 24+secretbox.Overhead {
+	if length < nonceSize+secretbox.Overhead {
 		return nil, ErrDecryptionFailed
 	}
-
 	buf := make([]byte, length)
 	if _, err := io.ReadFull(rp.conn, buf); err != nil {
-		return nil, fmt.Errorf("reading record body: %w", err)
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, fmt.Errorf("receiving record: %w", err)
 	}
 
-	nonceBytes := buf[:24]
-	nonceVal := parseNonce(nonceBytes)
-	if nonceVal != rp.receiveNonce {
-		return nil, fmt.Errorf("%w: got %d, expected %d", ErrBadNonce, nonceVal, rp.receiveNonce)
+	// The nonce travels with the record, but only the next one will do.
+	nonce := formatNonce(rp.recvNonce)
+	if [nonceSize]byte(buf) != nonce {
+		return nil, ErrBadNonce
 	}
-	rp.receiveNonce++
-
-	var nonce [24]byte
-	copy(nonce[:], nonceBytes)
-
-	box := buf[24:]
-	plaintext, ok := secretbox.Open(nil, box, &nonce, &rp.receiveKey)
+	plaintext, ok := secretbox.Open(nil, buf[nonceSize:], &nonce, &rp.recvKey)
 	if !ok {
 		return nil, ErrDecryptionFailed
 	}
-
+	rp.recvNonce++
 	return plaintext, nil
 }
 
-// Read implements io.Reader / net.Conn reading from sequential decrypted records.
+// Read implements net.Conn.
 func (rp *RecordPipe) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	rp.recvMu.Lock()
 	defer rp.recvMu.Unlock()
-
-	if len(rp.readBuf) > 0 {
-		n := copy(p, rp.readBuf)
-		rp.readBuf = rp.readBuf[n:]
-		return n, nil
+	for len(rp.unread) == 0 {
+		rec, err := rp.receiveLocked()
+		if err != nil {
+			return 0, err
+		}
+		rp.unread = rec
 	}
-
-	rec, err := rp.receiveRecordLocked()
-	if err != nil {
-		return 0, err
-	}
-
-	n := copy(p, rec)
-	if n < len(rec) {
-		rp.readBuf = rec[n:]
-	}
+	n := copy(p, rp.unread)
+	rp.unread = rp.unread[n:]
 	return n, nil
 }
 
-// Write implements io.Writer / net.Conn writing plaintext chunks as encrypted records.
+// Write implements net.Conn.
 func (rp *RecordPipe) Write(p []byte) (int, error) {
 	total := len(p)
-	const chunkSize = 64 * 1024
 	for len(p) > 0 {
-		chunk := p
-		if len(chunk) > chunkSize {
-			chunk = chunk[:chunkSize]
-		}
-		if err := rp.SendRecord(chunk); err != nil {
+		n := min(len(p), chunkSize)
+		if err := rp.SendRecord(p[:n]); err != nil {
 			return total - len(p), err
 		}
-		p = p[len(chunk):]
+		p = p[n:]
 	}
 	return total, nil
 }
 
-// StreamFrom streams data from an io.Reader into sequential records,
-// computing and returning the SHA-256 digest of the transmitted plaintext.
-func (rp *RecordPipe) StreamFrom(r io.Reader, chunkSize int, onProgress func(sent int64)) ([]byte, error) {
-	if chunkSize <= 0 {
-		chunkSize = 64 * 1024 // 64 KiB default chunk size
-	}
+// SendFrom sends exactly size bytes of r. It fails if r has fewer, and ignores
+// whatever r has beyond that.
+func (rp *RecordPipe) SendFrom(r io.Reader, size int64, progress func(n int64)) error {
 	buf := make([]byte, chunkSize)
-	hasher := sha256.New()
-	var totalSent int64
-
-	for {
-		n, err := r.Read(buf)
-		if n > 0 {
-			chunk := buf[:n]
-			hasher.Write(chunk)
-			if err := rp.SendRecord(chunk); err != nil {
-				return nil, fmt.Errorf("sending record: %w", err)
-			}
-			totalSent += int64(n)
-			if onProgress != nil {
-				onProgress(totalSent)
-			}
-		}
+	for sent := int64(0); sent < size; {
+		n, err := io.ReadFull(r, buf[:min(int64(len(buf)), size-sent)])
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				break
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return fmt.Errorf("the source ended after %d of %d bytes", sent+int64(n), size)
 			}
-			return nil, fmt.Errorf("reading source stream: %w", err)
+			return fmt.Errorf("reading the source: %w", err)
 		}
+		if err := rp.SendRecord(buf[:n]); err != nil {
+			return err
+		}
+		sent += int64(n)
+		progress(sent)
 	}
-
-	return hasher.Sum(nil), nil
+	return nil
 }
 
-// StreamTo reads sequential records until expectedBytes have been written to w,
-// computing and returning the SHA-256 digest of the received data.
-func (rp *RecordPipe) StreamTo(w io.Writer, expectedBytes int64, onProgress func(received int64)) ([]byte, error) {
-	hasher := sha256.New()
-	var totalReceived int64
-
-	if expectedBytes == 0 {
-		return hasher.Sum(nil), nil
-	}
-
-	for totalReceived < expectedBytes {
+// ReceiveTo writes the next size bytes the peer sends to w. The peer must not
+// send more than that in the same record.
+func (rp *RecordPipe) ReceiveTo(w io.Writer, size int64, progress func(n int64)) error {
+	for got := int64(0); got < size; {
 		rec, err := rp.ReceiveRecord()
 		if err != nil {
-			return nil, fmt.Errorf("receiving record at byte %d/%d: %w", totalReceived, expectedBytes, err)
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return fmt.Errorf("connection lost after %d of %d bytes: %w", got, size, err)
 		}
-		if int64(len(rec))+totalReceived > expectedBytes {
-			// Trim to expected length if peer sent oversized final record
-			rec = rec[:expectedBytes-totalReceived]
+		if int64(len(rec)) > size-got {
+			return errors.New("the other side sent more than it offered")
 		}
 		if _, err := w.Write(rec); err != nil {
-			return nil, fmt.Errorf("writing received chunk: %w", err)
+			return err
 		}
-		hasher.Write(rec)
-		totalReceived += int64(len(rec))
-		if onProgress != nil {
-			onProgress(totalReceived)
-		}
+		got += int64(len(rec))
+		progress(got)
 	}
-
-	return hasher.Sum(nil), nil
+	return nil
 }

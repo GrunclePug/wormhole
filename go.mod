@@ -5,6 +5,7 @@ go 1.27.5
 require (
 	filippo.io/edwards25519 v1.2.0
 	github.com/coder/websocket v1.8.17
+	github.com/grunclepug/rig v0.1.0
 	github.com/hashicorp/yamux v0.1.2
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	golang.org/x/crypto v0.62.0

@@ -1,0 +1,186 @@
+package cli
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+
+	"github.com/grunclepug/wormhole/internal/rendezvous"
+	"github.com/grunclepug/wormhole/internal/transit"
+)
+
+// sessionOptions are the options that decide how two sides meet.
+type sessionOptions struct {
+	relayURL string
+	appID    string
+	transit  string
+	code     string
+	zero     bool
+	words    int
+	silent   bool
+	verify   bool
+
+	// allowZero is set for commands that work with the public code.
+	allowZero bool
+}
+
+// register declares the options that every command has.
+func (o *sessionOptions) register(f *flags, appID string) {
+	f.string(&o.code, "", "code", "use this code, such as 4-purple-sausages", "c", "code")
+	f.string(&o.relayURL, rendezvous.DefaultRelayURL, "url", "mailbox server, the same on both sides", "relay-url")
+	f.string(&o.appID, appID, "id", "application ID, the same on both sides", "appid")
+	f.bool(&o.silent, "print only what matters to a script", "s", "silent")
+}
+
+func (o *sessionOptions) registerTransit(f *flags) {
+	f.string(&o.transit, transit.DefaultRelay, "address", "transit relay for when there is no direct route", "transit-helper")
+}
+
+func (o *sessionOptions) registerWords(f *flags) {
+	f.int(&o.words, 2, "number", "words in a new code", "code-length")
+}
+
+func (o *sessionOptions) registerZero(f *flags) {
+	o.allowZero = true
+	f.bool(&o.zero, "use the public code 0-, which protects nothing", "0", "zeromode")
+}
+
+func (o *sessionOptions) registerVerify(f *flags) {
+	f.bool(&o.verify, "show a verification string to compare with the other side", "verify")
+}
+
+func (o *sessionOptions) transitOptions(a *app) transit.Options {
+	return transit.Options{Relay: o.transit, Listen: a.listen}
+}
+
+// status returns where to write messages that --silent leaves out.
+func (o *sessionOptions) status(a *app) io.Writer {
+	if o.silent {
+		return io.Discard
+	}
+	return a.err
+}
+
+// setCode takes the code from at most one of the places it can come from.
+func (o *sessionOptions) setCode(args []string) error {
+	given := len(args)
+	if o.code != "" {
+		given++
+	}
+	if o.zero {
+		given++
+	}
+	switch {
+	case len(args) > 1:
+		return usagef("unexpected argument %q", args[1])
+	case given > 1:
+		return usagef("more than one code given")
+	case len(args) == 1:
+		o.code = args[0]
+	case o.zero:
+		o.code = rendezvous.ZeroCode
+	}
+	if o.code == "" {
+		return nil
+	}
+	return o.checkCode()
+}
+
+func (o *sessionOptions) checkCode() error {
+	if _, err := rendezvous.ParseCode(o.code); err != nil {
+		return usageError{err}
+	}
+	if o.code == rendezvous.ZeroCode && !o.allowZero {
+		return usagef("the code %s is public, so anyone could connect; choose another", rendezvous.ZeroCode)
+	}
+	return nil
+}
+
+// join starts a session with a code from the other side, asking for it if
+// necessary.
+func (o *sessionOptions) join(ctx context.Context, a *app) (*rendezvous.Session, error) {
+	if o.code == "" {
+		code, err := a.askCode(ctx)
+		if err != nil {
+			return nil, err
+		}
+		o.code = code
+		if err := o.checkCode(); err != nil {
+			return nil, err
+		}
+	}
+	o.warnZero(a)
+	sess, err := rendezvous.NewSessionWithCode(ctx, o.relayURL, o.appID, o.code)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Fprintln(o.status(a), "Waiting for the other side...")
+	return sess, nil
+}
+
+// host starts a session, with a new code unless there is one already, and
+// tells the user what to run on the other side.
+func (o *sessionOptions) host(ctx context.Context, a *app, onOtherSide func(code string) string) (*rendezvous.Session, error) {
+	var sess *rendezvous.Session
+	var err error
+	generated := o.code == ""
+	if generated {
+		if o.words < 1 {
+			return nil, usagef("--code-length must be at least 1")
+		}
+		sess, o.code, err = rendezvous.NewSession(ctx, o.relayURL, o.appID, o.words)
+	} else {
+		o.warnZero(a)
+		sess, err = rendezvous.NewSessionWithCode(ctx, o.relayURL, o.appID, o.code)
+	}
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case !o.silent:
+		fmt.Fprintf(a.err, "Wormhole code is: %s\nOn the other computer, please run:\n\n    %s\n\n", o.code, onOtherSide(shellQuote(o.code)))
+	case generated:
+		fmt.Fprintln(a.err, o.code)
+	}
+	return sess, nil
+}
+
+func (o *sessionOptions) warnZero(a *app) {
+	if o.code == rendezvous.ZeroCode {
+		fmt.Fprintf(o.status(a), "Warning: the code %s is public. Anyone on the same relay can take the other side's place.\n", rendezvous.ZeroCode)
+	}
+}
+
+// establish waits for the other side and, with --verify, has the user check
+// that it is the right one.
+func (o *sessionOptions) establish(ctx context.Context, a *app, sess *rendezvous.Session) error {
+	verifier, err := sess.EstablishKey(ctx)
+	if err != nil || !o.verify {
+		return err
+	}
+	fmt.Fprintf(a.err, "Verifier: %s\n", hex.EncodeToString(verifier))
+	ok, err := a.askTerminal(ctx, "Does the other side show the same verifier?")
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errVerifier
+	}
+	return nil
+}
+
+var errVerifier = errors.New("the verifiers don't match, so this isn't the right computer")
+
+// finish closes sess in the mood that err calls for.
+func finish(ctx context.Context, sess *rendezvous.Session, err error) {
+	mood := rendezvous.MoodHappy
+	switch {
+	case errors.Is(err, errVerifier):
+		mood = rendezvous.MoodScary
+	case err != nil:
+		mood = rendezvous.MoodErrory
+	}
+	sess.Close(ctx, mood)
+}

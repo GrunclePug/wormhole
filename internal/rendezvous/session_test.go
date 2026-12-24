@@ -1,215 +1,240 @@
 package rendezvous_test
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/grunclepug/wormhole/internal/relay/relaytest"
 	"github.com/grunclepug/wormhole/internal/rendezvous"
 )
 
-type mockRelayServer struct {
-	mu         sync.Mutex
-	nameplates map[string]string // nameplate -> mailbox
-	mailboxes  map[string][]*clientConn
-	messages   map[string][]rendezvous.MessageMsg // mailbox -> history
+const appID = "example.com/test"
+
+func testContext(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	t.Cleanup(cancel)
+	return ctx
 }
 
-type clientConn struct {
-	conn    *websocket.Conn
-	side    string
-	mailbox string
+type result struct {
+	verifier []byte
+	err      error
 }
 
-func newMockRelay() *mockRelayServer {
-	return &mockRelayServer{
-		nameplates: make(map[string]string),
-		mailboxes:  make(map[string][]*clientConn),
-		messages:   make(map[string][]rendezvous.MessageMsg),
-	}
+func establish(ctx context.Context, s *rendezvous.Session) <-chan result {
+	ch := make(chan result, 1)
+	go func() {
+		v, err := s.EstablishKey(ctx)
+		ch <- result{v, err}
+	}()
+	return ch
 }
 
-func (s *mockRelayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-	})
+func pair(t *testing.T, ctx context.Context, url string) (a, b *rendezvous.Session) {
+	t.Helper()
+	a, code, err := rendezvous.NewSession(ctx, url, appID, 2)
 	if err != nil {
-		return
+		t.Fatal(err)
 	}
-	defer conn.Close(websocket.StatusNormalClosure, "")
-
-	ctx := r.Context()
-	// Send welcome
-	welcome := rendezvous.WelcomeMsg{
-		Type: "welcome",
-		Welcome: map[string]any{
-			"motd": "test relay",
-		},
+	b, err = rendezvous.NewSessionWithCode(ctx, url, appID, code)
+	if err != nil {
+		t.Fatal(err)
 	}
-	wData, _ := json.Marshal(welcome)
-	_ = conn.Write(ctx, websocket.MessageBinary, wData)
+	ca, cb := establish(ctx, a), establish(ctx, b)
+	ra, rb := <-ca, <-cb
+	if ra.err != nil || rb.err != nil {
+		t.Fatalf("EstablishKey: %v, %v", ra.err, rb.err)
+	}
+	if len(ra.verifier) != 32 || !bytes.Equal(ra.verifier, rb.verifier) {
+		t.Fatalf("verifiers %x and %x", ra.verifier, rb.verifier)
+	}
+	t.Cleanup(func() {
+		a.Close(ctx, rendezvous.MoodHappy)
+		b.Close(ctx, rendezvous.MoodHappy)
+	})
+	return a, b
+}
 
-	cc := &clientConn{conn: conn}
+func TestSession(t *testing.T) {
+	url, _ := relaytest.Start(t)
+	ctx := testContext(t)
+	a, b := pair(t, ctx, url)
 
-	for {
-		msgType, data, err := conn.Read(ctx)
+	for i := range 50 {
+		if err := a.SendAppMessage(ctx, fmt.Appendf(nil, "message %d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 50 {
+		got, err := b.ReceiveAppMessage(ctx)
+		if err != nil || string(got) != fmt.Sprintf("message %d", i) {
+			t.Fatalf("message %d: %q, %v", i, got, err)
+		}
+	}
+	ka, err := a.DeriveKey("purpose", 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kb, _ := b.DeriveKey("purpose", 32); !bytes.Equal(ka, kb) {
+		t.Fatal("derived keys differ")
+	}
+}
+
+// TestLargeMessage: anything above 32 KiB used to break the connection.
+func TestLargeMessage(t *testing.T) {
+	url, _ := relaytest.Start(t)
+	ctx := testContext(t)
+	a, b := pair(t, ctx, url)
+
+	big := bytes.Repeat([]byte{0xa5}, rendezvous.MaxMessage)
+	if err := a.SendAppMessage(ctx, big); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := b.ReceiveAppMessage(ctx); err != nil || !bytes.Equal(got, big) {
+		t.Fatalf("got %d bytes, %v", len(got), err)
+	}
+	if err := a.SendAppMessage(ctx, append(big, 0)); !errors.Is(err, rendezvous.ErrTooLarge) {
+		t.Fatalf("oversized message: %v", err)
+	}
+}
+
+func TestWrongCode(t *testing.T) {
+	url, _ := relaytest.Start(t)
+	ctx := testContext(t)
+	a, err := rendezvous.NewSessionWithCode(ctx, url, appID, "5-right-words")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := rendezvous.NewSessionWithCode(ctx, url, appID, "5-wrong-words")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, cb := establish(ctx, a), establish(ctx, b)
+	for _, r := range []result{<-ca, <-cb} {
+		if !errors.Is(r.err, rendezvous.ErrWrongCode) || r.verifier != nil {
+			t.Fatalf("EstablishKey = %x, %v", r.verifier, r.err)
+		}
+	}
+	// Nothing may be sent or derived without a confirmed key.
+	if err := a.SendAppMessage(ctx, []byte("secret")); !errors.Is(err, rendezvous.ErrNoKeyYet) {
+		t.Fatalf("SendAppMessage = %v", err)
+	}
+	if _, err := a.DeriveKey("x", 32); !errors.Is(err, rendezvous.ErrNoKeyYet) {
+		t.Fatalf("DeriveKey = %v", err)
+	}
+}
+
+func TestThirdPartyIsTurnedAway(t *testing.T) {
+	url, _ := relaytest.Start(t)
+	ctx := testContext(t)
+	for i := range 3 {
+		s, err := rendezvous.NewSessionWithCode(ctx, url, appID, "5-some-words")
+		if (err == nil) != (i < 2) {
+			t.Fatalf("session %d: %v", i, err)
+		}
+		if err == nil {
+			defer s.Close(ctx, rendezvous.MoodErrory)
+		}
+	}
+}
+
+// fakeServer runs a mailbox server that answers however the test likes.
+func fakeServer(t *testing.T, serve func(ctx context.Context, c *websocket.Conn)) string {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
 		}
-		if msgType != websocket.MessageBinary && msgType != websocket.MessageText {
-			continue
-		}
+		defer c.CloseNow()
+		serve(r.Context(), c)
+	}))
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http")
+}
 
-		var base rendezvous.BaseMessage
-		if err := json.Unmarshal(data, &base); err != nil {
-			continue
-		}
+func say(ctx context.Context, c *websocket.Conn, s string) {
+	_ = c.Write(ctx, websocket.MessageText, []byte(s))
+}
 
-		switch base.Type {
-		case "bind":
-			var b rendezvous.BindMsg
-			_ = json.Unmarshal(data, &b)
-			cc.side = b.Side
-
-		case "allocate":
-			s.mu.Lock()
-			np := "1"
-			s.nameplates[np] = "mb-1"
-			s.mu.Unlock()
-			resp, _ := json.Marshal(rendezvous.AllocatedMsg{Type: "allocated", Nameplate: np})
-			_ = conn.Write(ctx, websocket.MessageBinary, resp)
-
-		case "claim":
-			var cl rendezvous.ClaimMsg
-			_ = json.Unmarshal(data, &cl)
-			s.mu.Lock()
-			mb, ok := s.nameplates[cl.Nameplate]
-			if !ok {
-				mb = "mb-" + cl.Nameplate
-				s.nameplates[cl.Nameplate] = mb
-			}
-			s.mu.Unlock()
-			resp, _ := json.Marshal(rendezvous.ClaimedMsg{Type: "claimed", Mailbox: mb})
-			_ = conn.Write(ctx, websocket.MessageBinary, resp)
-
-		case "release":
-			resp, _ := json.Marshal(rendezvous.ReleasedMsg{Type: "released"})
-			_ = conn.Write(ctx, websocket.MessageBinary, resp)
-
-		case "open":
-			var op rendezvous.OpenMsg
-			_ = json.Unmarshal(data, &op)
-			s.mu.Lock()
-			cc.mailbox = op.Mailbox
-			s.mailboxes[op.Mailbox] = append(s.mailboxes[op.Mailbox], cc)
-			// Replay past messages in this mailbox
-			for _, m := range s.messages[op.Mailbox] {
-				mData, _ := json.Marshal(m)
-				_ = conn.Write(ctx, websocket.MessageBinary, mData)
-			}
-			s.mu.Unlock()
-
-		case "add":
-			var add rendezvous.AddMsg
-			_ = json.Unmarshal(data, &add)
-			s.mu.Lock()
-			msg := rendezvous.MessageMsg{
-				Type:  "message",
-				Side:  cc.side,
-				Phase: add.Phase,
-				Body:  add.Body,
-				ID:    add.ID,
-			}
-			s.messages[cc.mailbox] = append(s.messages[cc.mailbox], msg)
-			mData, _ := json.Marshal(msg)
-			for _, client := range s.mailboxes[cc.mailbox] {
-				_ = client.conn.Write(ctx, websocket.MessageBinary, mData)
-			}
-			s.mu.Unlock()
-
-		case "close":
-			resp, _ := json.Marshal(rendezvous.ClosedMsg{Type: "closed"})
-			_ = conn.Write(ctx, websocket.MessageBinary, resp)
-		}
+func TestServerRefusal(t *testing.T) {
+	url := fakeServer(t, func(ctx context.Context, c *websocket.Conn) {
+		say(ctx, c, `{"type":"welcome","welcome":{"error":"go away"}}`)
+		c.Read(ctx)
+	})
+	_, _, err := rendezvous.NewSession(testContext(t), url, appID, 2)
+	if err == nil || !strings.Contains(err.Error(), "go away") {
+		t.Fatalf("NewSession = %v", err)
 	}
 }
 
-func TestRendezvousSessionE2E(t *testing.T) {
-	mockRelay := newMockRelay()
-	ts := httptest.NewServer(mockRelay)
-	defer ts.Close()
-
-	relayURL := "ws" + strings.TrimPrefix(ts.URL, "http")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	// 1. Sender initializes session
-	senderSess, code, err := rendezvous.NewSenderSession(ctx, relayURL, rendezvous.DefaultAppID, 2)
+// TestCloseDoesNotHang: Close used to wait without limit for a server that
+// never confirmed the release of the nameplate.
+func TestCloseDoesNotHang(t *testing.T) {
+	url := fakeServer(t, func(ctx context.Context, c *websocket.Conn) {
+		say(ctx, c, `{"type":"welcome","welcome":{}}`)
+		say(ctx, c, `{"type":"claimed","mailbox":"m"}`)
+		for {
+			if _, _, err := c.Read(ctx); err != nil {
+				return
+			}
+		}
+	})
+	s, err := rendezvous.NewSessionWithCode(testContext(t), url, appID, "1-a-b")
 	if err != nil {
-		t.Fatalf("NewSenderSession failed: %v", err)
+		t.Fatal(err)
 	}
+	done := make(chan struct{})
+	go func() { s.Close(context.Background(), rendezvous.MoodHappy); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close hangs")
+	}
+}
 
-	// 2. Receiver connects using the generated code
-	receiverSess, err := rendezvous.NewReceiverSession(ctx, relayURL, rendezvous.DefaultAppID, code)
+// TestReflectedMessages: a relay that plays our own messages back to us, under
+// our side or another, must not get a session out of it.
+func TestReflectedMessages(t *testing.T) {
+	url := fakeServer(t, func(ctx context.Context, c *websocket.Conn) {
+		say(ctx, c, `{"type":"welcome","welcome":{}}`)
+		say(ctx, c, `{"type":"claimed","mailbox":"m"}`)
+		for {
+			_, data, err := c.Read(ctx)
+			if err != nil {
+				return
+			}
+			if s := string(data); strings.Contains(s, `"type":"add"`) {
+				say(ctx, c, strings.Replace(s, `"type":"add"`, `"type":"message","side":"evil"`, 1))
+			}
+		}
+	})
+	s, err := rendezvous.NewSessionWithCode(testContext(t), url, appID, "1-a-b")
 	if err != nil {
-		t.Fatalf("NewReceiverSession failed: %v", err)
+		t.Fatal(err)
 	}
-
-	// 3. Both establish and confirm keys concurrently
-	var senderKey, receiverKey []byte
-	var senderVerifier, receiverVerifier []byte
-	var senderErr, receiverErr error
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		defer wg.Done()
-		senderKey, senderVerifier, senderErr = senderSess.EstablishKey(ctx)
-	}()
-
-	go func() {
-		defer wg.Done()
-		receiverKey, receiverVerifier, receiverErr = receiverSess.EstablishKey(ctx)
-	}()
-
-	wg.Wait()
-
-	if senderErr != nil {
-		t.Fatalf("sender EstablishKey failed: %v", senderErr)
+	if _, err := s.EstablishKey(testContext(t)); err == nil {
+		t.Fatal("EstablishKey accepted a reflected exchange")
 	}
-	if receiverErr != nil {
-		t.Fatalf("receiver EstablishKey failed: %v", receiverErr)
-	}
+}
 
-	if string(senderKey) != string(receiverKey) {
-		t.Fatalf("keys differed between sender and receiver: %x != %x", senderKey, receiverKey)
-	}
-	if string(senderVerifier) != string(receiverVerifier) {
-		t.Fatalf("verifiers differed: %x != %x", senderVerifier, receiverVerifier)
-	}
-
-	// 4. Test encrypted numeric application messages
-	testMsg := []byte("Hello via pure Go Wormhole!")
-	if err := senderSess.SendAppMessage(ctx, testMsg); err != nil {
-		t.Fatalf("sender SendAppMessage failed: %v", err)
-	}
-
-	received, err := receiverSess.ReceiveAppMessage(ctx)
+func TestCancelWhileWaiting(t *testing.T) {
+	url, _ := relaytest.Start(t)
+	ctx, cancel := context.WithCancel(testContext(t))
+	s, _, err := rendezvous.NewSession(ctx, url, appID, 2)
 	if err != nil {
-		t.Fatalf("receiver ReceiveAppMessage failed: %v", err)
+		t.Fatal(err)
 	}
-	if string(received) != string(testMsg) {
-		t.Fatalf("received message mismatch: %s != %s", received, testMsg)
+	ch := establish(ctx, s)
+	cancel()
+	if r := <-ch; !errors.Is(r.err, context.Canceled) {
+		t.Fatalf("EstablishKey = %v", r.err)
 	}
-
-	_ = senderSess.Close(ctx, "happy")
-	_ = receiverSess.Close(ctx, "happy")
 }

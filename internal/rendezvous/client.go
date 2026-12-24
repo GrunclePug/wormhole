@@ -1,3 +1,6 @@
+// Package rendezvous connects two clients through a Magic Wormhole mailbox
+// server and establishes the shared key between them. The server is untrusted:
+// it sees nameplates, sizes and timing, never keys or contents.
 package rendezvous
 
 import (
@@ -5,356 +8,318 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
 )
 
-// RandomHex returns n random bytes formatted as a lowercase hex string.
-func RandomHex(n int) string {
-	buf := make([]byte, n)
-	if _, err := io.ReadFull(rand.Reader, buf); err != nil {
-		panic(err)
-	}
-	return hex.EncodeToString(buf)
-}
+const (
+	// maxFrame bounds one WebSocket message from the server. A mailbox body is
+	// hex inside JSON, so it is a little over twice the plaintext.
+	maxFrame = 16 << 20
 
-// Client manages the WebSocket connection to the Rendezvous / Mailbox Server.
-type Client struct {
+	// maxPending bounds the peer messages held until someone asks for them.
+	// Past it the client stops reading, which pushes back on the server.
+	maxPending = 32 << 20
+
+	welcomeTimeout = 10 * time.Second
+	closeTimeout   = 2 * time.Second
+)
+
+// client speaks the mailbox protocol over one WebSocket connection. The read
+// loop records what the server says; callers wait for the state they need.
+type client struct {
 	relayURL string
 	appID    string
 	side     string
 
 	conn   *websocket.Conn
-	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu      sync.Mutex
-	writeMu sync.Mutex
-
-	welcomeChan  chan map[string]any
-	allocateChan chan string
-	claimChan    chan string
-	releaseChan  chan struct{}
-	closeChan    chan struct{}
-	errChan      chan error
-
-	// Message listeners: map from phase to channel
-	phaseSubscribers map[string]chan *MessageMsg
-	// All messages channel
-	allMessages chan *MessageMsg
-	// Unhandled messages buffer
-	bufferedMessages []*MessageMsg
+	mu        sync.Mutex
+	changed   chan struct{} // closed and replaced whenever the state below changes
+	welcomed  bool
+	nameplate string
+	mailbox   string
+	closed    bool
+	err       error                  // why the connection is unusable
+	pending   map[string]peerMessage // by phase; the first message of a phase wins
+	pendingN  int                    // bytes in pending
 }
 
-// NewClient initializes a Client.
-func NewClient(relayURL, appID, side string) *Client {
+func randomHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b) // never fails: crypto/rand aborts the program instead
+	return hex.EncodeToString(b)
+}
+
+func newClient(relayURL, appID string) *client {
 	if relayURL == "" {
 		relayURL = DefaultRelayURL
 	}
 	if appID == "" {
 		appID = DefaultAppID
 	}
-	if side == "" {
-		side = RandomHex(8) // 16 hex chars (8 bytes)
-	}
-	return &Client{
-		relayURL:         relayURL,
-		appID:            appID,
-		side:             side,
-		welcomeChan:      make(chan map[string]any, 1),
-		allocateChan:     make(chan string, 1),
-		claimChan:        make(chan string, 1),
-		releaseChan:      make(chan struct{}, 1),
-		closeChan:        make(chan struct{}, 1),
-		errChan:          make(chan error, 1),
-		phaseSubscribers: make(map[string]chan *MessageMsg),
-		allMessages:      make(chan *MessageMsg, 64),
+	return &client{
+		relayURL: relayURL,
+		appID:    appID,
+		side:     randomHex(8),
+		changed:  make(chan struct{}),
+		pending:  make(map[string]peerMessage),
 	}
 }
 
-// Side returns the local side identifier.
-func (c *Client) Side() string {
-	return c.side
-}
-
-// AppID returns the bound application identifier.
-func (c *Client) AppID() string {
-	return c.appID
-}
-
-// Connect dials the WebSocket relay server and binds the appID and side.
-func (c *Client) Connect(ctx context.Context) error {
-	c.ctx, c.cancel = context.WithCancel(ctx)
-
-	conn, _, err := websocket.Dial(c.ctx, c.relayURL, nil)
+// connect dials the server, waits for its welcome and binds our side.
+func (c *client) connect(ctx context.Context) error {
+	conn, _, err := websocket.Dial(ctx, c.relayURL, nil)
 	if err != nil {
 		return fmt.Errorf("connecting to relay %s: %w", c.relayURL, err)
 	}
+	conn.SetReadLimit(maxFrame)
 	c.conn = conn
 
-	go c.readLoop()
+	// The connection outlives ctx, so that close can still say goodbye after a
+	// cancellation.
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	c.cancel = cancel
+	go c.readLoop(runCtx)
 
-	// Wait for welcome message or timeout
-	select {
-	case <-c.welcomeChan:
-		// Welcome received
-	case err := <-c.errChan:
-		return fmt.Errorf("error waiting for welcome: %w", err)
-	case <-c.ctx.Done():
-		return c.ctx.Err()
-	case <-time.After(10 * time.Second):
-		// Welcome is optional or may be delayed, proceed to bind
+	waitCtx, stop := context.WithTimeout(ctx, welcomeTimeout)
+	defer stop()
+	if err := c.await(waitCtx, func() bool { return c.welcomed }); err != nil {
+		c.abort()
+		if waitCtx.Err() != nil && ctx.Err() == nil {
+			return errors.New("the relay did not send a welcome message")
+		}
+		return err
 	}
-
-	// Send bind command
-	bind := NewBindMsg(c.appID, c.side)
-	if err := c.sendJSON(c.ctx, bind); err != nil {
-		return fmt.Errorf("sending bind: %w", err)
+	if err := c.send(ctx, bindMsg{Type: "bind", AppID: c.appID, Side: c.side}); err != nil {
+		c.abort()
+		return fmt.Errorf("binding to relay: %w", err)
 	}
-
 	return nil
 }
 
-func (c *Client) sendJSON(ctx context.Context, v any) error {
+func (c *client) send(ctx context.Context, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	// The Python server expects binary WebSocket frames
 	return c.conn.Write(ctx, websocket.MessageBinary, data)
 }
 
-func (c *Client) readLoop() {
-	defer func() {
-		c.conn.Close(websocket.StatusNormalClosure, "read loop ended")
-	}()
+// broadcast wakes everyone in await. The caller holds c.mu.
+func (c *client) broadcast() {
+	close(c.changed)
+	c.changed = make(chan struct{})
+}
 
+// await blocks until ready reports true. It checks ready before the connection
+// error, so what the server delivered before a disconnect still counts. ready
+// runs with c.mu held.
+func (c *client) await(ctx context.Context, ready func() bool) error {
 	for {
-		msgType, data, err := c.conn.Read(c.ctx)
+		c.mu.Lock()
+		if ready() {
+			c.mu.Unlock()
+			return nil
+		}
+		err, changed := c.err, c.changed
+		c.mu.Unlock()
 		if err != nil {
-			select {
-			case <-c.ctx.Done():
-			default:
-				select {
-				case c.errChan <- err:
-				default:
-				}
-			}
+			return err
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (c *client) readLoop(ctx context.Context) {
+	for {
+		_, data, err := c.conn.Read(ctx)
+		if err != nil {
+			c.fail(fmt.Errorf("relay connection lost: %w", err))
 			return
 		}
-
-		if msgType != websocket.MessageBinary && msgType != websocket.MessageText {
-			continue
+		var msg serverMsg
+		if err := json.Unmarshal(data, &msg); err != nil {
+			c.fail(fmt.Errorf("malformed message from relay: %w", err))
+			return
 		}
+		c.handle(msg)
 
-		var base BaseMessage
-		if err := json.Unmarshal(data, &base); err != nil {
-			continue
+		// Leave the rest in the socket until there is room again.
+		if err := c.awaitRoom(ctx); err != nil {
+			return
 		}
-
-		c.handleServerMessage(base.Type, data)
 	}
 }
 
-func (c *Client) handleServerMessage(msgType string, data []byte) {
+func (c *client) awaitRoom(ctx context.Context) error {
+	for {
+		c.mu.Lock()
+		full, changed := c.pendingN > maxPending, c.changed
+		c.mu.Unlock()
+		if !full {
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (c *client) fail(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	switch msgType {
-	case "welcome":
-		var msg WelcomeMsg
-		if err := json.Unmarshal(data, &msg); err == nil {
-			select {
-			case c.welcomeChan <- msg.Welcome:
-			default:
-			}
-		}
-
-	case "allocated":
-		var msg AllocatedMsg
-		if err := json.Unmarshal(data, &msg); err == nil {
-			select {
-			case c.allocateChan <- msg.Nameplate:
-			default:
-			}
-		}
-
-	case "claimed":
-		var msg ClaimedMsg
-		if err := json.Unmarshal(data, &msg); err == nil {
-			select {
-			case c.claimChan <- msg.Mailbox:
-			default:
-			}
-		}
-
-	case "released":
-		select {
-		case c.releaseChan <- struct{}{}:
-		default:
-		}
-
-	case "closed":
-		select {
-		case c.closeChan <- struct{}{}:
-		default:
-		}
-
-	case "message":
-		var msg MessageMsg
-		if err := json.Unmarshal(data, &msg); err == nil {
-			// Dispatch to phase subscriber if any
-			if ch, ok := c.phaseSubscribers[msg.Phase]; ok {
-				select {
-				case ch <- &msg:
-				default:
-				}
-			} else {
-				// Buffer unhandled message
-				c.bufferedMessages = append(c.bufferedMessages, &msg)
-			}
-			// Also send to allMessages
-			select {
-			case c.allMessages <- &msg:
-			default:
-			}
-		}
-
-	case "error":
-		var msg ErrorMsg
-		if err := json.Unmarshal(data, &msg); err == nil {
-			err := fmt.Errorf("relay server error: %s", msg.Error)
-			select {
-			case c.errChan <- err:
-			default:
-			}
-		}
+	if c.err == nil {
+		c.err = err
 	}
+	c.broadcast()
 }
 
-// Allocate requests a new nameplate from the server.
-func (c *Client) Allocate(ctx context.Context) (string, error) {
-	if err := c.sendJSON(ctx, AllocateMsg{Type: "allocate"}); err != nil {
-		return "", err
-	}
-	select {
-	case nameplate := <-c.allocateChan:
-		return nameplate, nil
-	case err := <-c.errChan:
-		return "", err
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
-}
-
-// Claim claims a nameplate and returns the associated mailbox ID.
-func (c *Client) Claim(ctx context.Context, nameplate string) (string, error) {
-	if err := c.sendJSON(ctx, ClaimMsg{Type: "claim", Nameplate: nameplate}); err != nil {
-		return "", err
-	}
-	select {
-	case mailbox := <-c.claimChan:
-		return mailbox, nil
-	case err := <-c.errChan:
-		return "", err
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
-}
-
-// Release releases a claimed nameplate.
-func (c *Client) Release(ctx context.Context, nameplate string) error {
-	if err := c.sendJSON(ctx, ReleaseMsg{Type: "release", Nameplate: nameplate}); err != nil {
-		return err
-	}
-	select {
-	case <-c.releaseChan:
-		return nil
-	case err := <-c.errChan:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// Open opens a mailbox and subscribes to its message stream.
-func (c *Client) Open(ctx context.Context, mailbox string) error {
-	return c.sendJSON(ctx, OpenMsg{Type: "open", Mailbox: mailbox})
-}
-
-// Add posts a message to the open mailbox. Body bytes will be hex-encoded.
-func (c *Client) Add(ctx context.Context, phase string, body []byte) error {
-	msg := AddMsg{
-		Type:  "add",
-		Phase: phase,
-		Body:  hex.EncodeToString(body),
-		ID:    RandomHex(4),
-	}
-	return c.sendJSON(ctx, msg)
-}
-
-// WaitForPhase waits for a message on a given phase from the peer (filtering out our own side).
-func (c *Client) WaitForPhase(ctx context.Context, phase string) (*MessageMsg, error) {
+func (c *client) handle(msg serverMsg) {
 	c.mu.Lock()
-	// Check if already buffered
-	for i, m := range c.bufferedMessages {
-		if m.Phase == phase && m.Side != c.side {
-			// Remove from buffer and return
-			c.bufferedMessages = append(c.bufferedMessages[:i], c.bufferedMessages[i+1:]...)
-			c.mu.Unlock()
-			return m, nil
+	defer c.mu.Unlock()
+	defer c.broadcast()
+
+	switch msg.Type {
+	case "welcome":
+		var w struct {
+			Error string `json:"error"`
 		}
-	}
-
-	ch := make(chan *MessageMsg, 4)
-	c.phaseSubscribers[phase] = ch
-	c.mu.Unlock()
-
-	defer func() {
-		c.mu.Lock()
-		delete(c.phaseSubscribers, phase)
-		c.mu.Unlock()
-	}()
-
-	for {
-		select {
-		case msg := <-ch:
-			if msg.Side != c.side {
-				return msg, nil
-			}
-			// Ignore echoes of our own messages
-		case err := <-c.errChan:
-			return nil, err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		// A welcome with an error means the server refuses to serve us.
+		if json.Unmarshal(msg.Welcome, &w) == nil && w.Error != "" {
+			c.err = fmt.Errorf("the relay refused the connection: %q", w.Error)
+			return
+		}
+		c.welcomed = true
+	case "allocated":
+		c.nameplate = msg.Nameplate
+	case "claimed":
+		c.mailbox = msg.Mailbox
+	case "closed":
+		c.closed = true
+	case "message":
+		// The server echoes our own messages back.
+		if msg.Side == c.side {
+			return
+		}
+		if _, dup := c.pending[msg.Phase]; dup {
+			return
+		}
+		c.pending[msg.Phase] = peerMessage{side: msg.Side, body: msg.Body}
+		c.pendingN += len(msg.Phase) + len(msg.Body)
+	case "error":
+		if c.err == nil {
+			c.err = relayError(msg.Error)
 		}
 	}
 }
 
-// Close closes the open mailbox and WebSocket connection.
-func (c *Client) Close(ctx context.Context, mailbox, mood string) error {
-	if mood == "" {
-		mood = "happy"
+func relayError(reason string) error {
+	if reason == "crowded" {
+		return errors.New("the relay says two others are already using this code; start again with a new one")
 	}
-	_ = c.sendJSON(ctx, CloseMsg{Type: "close", Mailbox: mailbox, Mood: mood})
+	return fmt.Errorf("the relay reported an error: %q", reason)
+}
 
-	select {
-	case <-c.closeChan:
-	case <-time.After(2 * time.Second):
-	case <-ctx.Done():
+func (c *client) allocate(ctx context.Context) (string, error) {
+	if err := c.send(ctx, allocateMsg{Type: "allocate"}); err != nil {
+		return "", err
 	}
+	var nameplate string
+	err := c.await(ctx, func() bool {
+		nameplate = c.nameplate
+		return nameplate != ""
+	})
+	return nameplate, err
+}
 
+func (c *client) claim(ctx context.Context, nameplate string) (string, error) {
+	if err := c.send(ctx, claimMsg{Type: "claim", Nameplate: nameplate}); err != nil {
+		return "", err
+	}
+	var mailbox string
+	err := c.await(ctx, func() bool {
+		mailbox = c.mailbox
+		return mailbox != ""
+	})
+	return mailbox, err
+}
+
+func (c *client) release(ctx context.Context, nameplate string) error {
+	return c.send(ctx, releaseMsg{Type: "release", Nameplate: nameplate})
+}
+
+func (c *client) open(ctx context.Context, mailbox string) error {
+	return c.send(ctx, openMsg{Type: "open", Mailbox: mailbox})
+}
+
+func (c *client) add(ctx context.Context, phase string, body []byte) error {
+	return c.send(ctx, addMsg{Type: "add", Phase: phase, Body: hex.EncodeToString(body), ID: randomHex(4)})
+}
+
+// receive takes the peer's message for a phase, waiting for it if need be.
+func (c *client) receive(ctx context.Context, phase string) (side string, body []byte, err error) {
+	var msg peerMessage
+	err = c.await(ctx, func() bool {
+		m, ok := c.pending[phase]
+		if !ok {
+			return false
+		}
+		msg = m
+		delete(c.pending, phase)
+		c.pendingN -= len(phase) + len(m.body)
+		c.broadcast()
+		return true
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	body, err = hex.DecodeString(msg.body)
+	if err != nil {
+		return "", nil, fmt.Errorf("decoding phase %q: %w", phase, err)
+	}
+	return msg.side, body, nil
+}
+
+// abort drops the connection without a goodbye.
+func (c *client) abort() {
 	if c.cancel != nil {
 		c.cancel()
 	}
 	if c.conn != nil {
-		_ = c.conn.Close(websocket.StatusNormalClosure, "closed")
+		_ = c.conn.CloseNow()
 	}
-	return nil
+}
+
+// close releases the nameplate and mailbox and drops the connection. It gives
+// the server a moment to confirm, so that messages sent just before still go
+// out, but never waits longer than closeTimeout.
+func (c *client) close(ctx context.Context, nameplate, mailbox, mood string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+	defer cancel()
+	defer c.abort()
+
+	if nameplate != "" {
+		if err := c.release(ctx, nameplate); err != nil {
+			return
+		}
+	}
+	if mailbox == "" {
+		return
+	}
+	if err := c.send(ctx, closeMsg{Type: "close", Mailbox: mailbox, Mood: mood}); err != nil {
+		return
+	}
+	_ = c.await(ctx, func() bool { return c.closed })
 }

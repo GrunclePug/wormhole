@@ -1,13 +1,13 @@
-package spake2_test
+package spake2
 
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"math/big"
 	"testing"
 
 	"filippo.io/edwards25519"
-	"github.com/grunclepug/wormhole/internal/crypto/spake2"
 )
 
 func scalarFromInt(val int64) *edwards25519.Scalar {
@@ -29,11 +29,11 @@ func TestPythonGoldenVector(t *testing.T) {
 	pw := []byte("4-purple-accordion")
 	appID := []byte("lothar.com/wormhole/text-or-file-xfer")
 
-	sA, err := spake2.NewSPAKE2Symmetric(pw, appID)
+	sA, err := NewSPAKE2Symmetric(pw, appID)
 	if err != nil {
 		t.Fatalf("failed to create SPAKE2 A: %v", err)
 	}
-	sB, err := spake2.NewSPAKE2Symmetric(pw, appID)
+	sB, err := NewSPAKE2Symmetric(pw, appID)
 	if err != nil {
 		t.Fatalf("failed to create SPAKE2 B: %v", err)
 	}
@@ -41,13 +41,13 @@ func TestPythonGoldenVector(t *testing.T) {
 	xA := scalarFromInt(123456789)
 	yB := scalarFromInt(987654321)
 
-	msgA, err := sA.StartWithScalar(xA)
+	msgA, err := sA.start(xA)
 	if err != nil {
-		t.Fatalf("A.StartWithScalar failed: %v", err)
+		t.Fatalf("A.start failed: %v", err)
 	}
-	msgB, err := sB.StartWithScalar(yB)
+	msgB, err := sB.start(yB)
 	if err != nil {
-		t.Fatalf("B.StartWithScalar failed: %v", err)
+		t.Fatalf("B.start failed: %v", err)
 	}
 
 	expectedMsgAHex := "535400c5145d2e886bf02571a129641fc780dab40ac131568c803f0b5cf6a0606c"
@@ -78,7 +78,7 @@ func TestPythonGoldenVector(t *testing.T) {
 		t.Fatalf("key mismatch: got %x, want %s", keyA, expectedKeyHex)
 	}
 
-	verifierA, err := spake2.DeriveVerifier(keyA)
+	verifierA, err := DeriveVerifier(keyA)
 	if err != nil {
 		t.Fatalf("DeriveVerifier failed: %v", err)
 	}
@@ -93,11 +93,11 @@ func TestExchangeSuccess(t *testing.T) {
 	pw := []byte("7-guitar-banjo")
 	appID := []byte("lothar.com/wormhole/text-or-file-xfer")
 
-	alice, err := spake2.NewSPAKE2Symmetric(pw, appID)
+	alice, err := NewSPAKE2Symmetric(pw, appID)
 	if err != nil {
 		t.Fatalf("NewSPAKE2Symmetric alice: %v", err)
 	}
-	bob, err := spake2.NewSPAKE2Symmetric(pw, appID)
+	bob, err := NewSPAKE2Symmetric(pw, appID)
 	if err != nil {
 		t.Fatalf("NewSPAKE2Symmetric bob: %v", err)
 	}
@@ -124,11 +124,11 @@ func TestExchangeSuccess(t *testing.T) {
 		t.Fatalf("keys differed: %x != %x", keyAlice, keyBob)
 	}
 
-	verifierAlice, err := spake2.DeriveVerifier(keyAlice)
+	verifierAlice, err := DeriveVerifier(keyAlice)
 	if err != nil {
 		t.Fatalf("derive verifier alice: %v", err)
 	}
-	verifierBob, err := spake2.DeriveVerifier(keyBob)
+	verifierBob, err := DeriveVerifier(keyBob)
 	if err != nil {
 		t.Fatalf("derive verifier bob: %v", err)
 	}
@@ -141,8 +141,8 @@ func TestExchangeSuccess(t *testing.T) {
 func TestExchangeWrongPassword(t *testing.T) {
 	appID := []byte("lothar.com/wormhole/text-or-file-xfer")
 
-	alice, _ := spake2.NewSPAKE2Symmetric([]byte("password123"), appID)
-	bob, _ := spake2.NewSPAKE2Symmetric([]byte("password999"), appID)
+	alice, _ := NewSPAKE2Symmetric([]byte("password123"), appID)
+	bob, _ := NewSPAKE2Symmetric([]byte("password999"), appID)
 
 	msgA, _ := alice.Start()
 	msgB, _ := bob.Start()
@@ -166,14 +166,14 @@ func TestReflectionThwarted(t *testing.T) {
 	pw := []byte("secret")
 	appID := []byte("lothar.com/wormhole/text-or-file-xfer")
 
-	s, _ := spake2.NewSPAKE2Symmetric(pw, appID)
+	s, _ := NewSPAKE2Symmetric(pw, appID)
 	msg, err := s.Start()
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
 
 	_, err = s.Finish(msg)
-	if err != spake2.ErrReflectionThwarted {
+	if err != ErrReflectionThwarted {
 		t.Fatalf("expected ErrReflectionThwarted, got %v", err)
 	}
 }
@@ -187,18 +187,18 @@ func TestPhaseEncryption(t *testing.T) {
 
 	side := "abcdef01"
 	phase := "version"
-	phaseKey, err := spake2.DerivePhaseKey(key, side, phase)
+	phaseKey, err := DerivePhaseKey(key, side, phase)
 	if err != nil {
 		t.Fatalf("DerivePhaseKey: %v", err)
 	}
 
 	plaintext := []byte(`{"app_versions": {"foo": "1.0"}}`)
-	ciphertext, err := spake2.EncryptPhase(phaseKey, plaintext)
+	ciphertext, err := EncryptPhase(phaseKey, plaintext)
 	if err != nil {
 		t.Fatalf("EncryptPhase: %v", err)
 	}
 
-	decrypted, err := spake2.DecryptPhase(phaseKey, ciphertext)
+	decrypted, err := DecryptPhase(phaseKey, ciphertext)
 	if err != nil {
 		t.Fatalf("DecryptPhase: %v", err)
 	}
@@ -209,8 +209,80 @@ func TestPhaseEncryption(t *testing.T) {
 
 	// Decryption with wrong key must fail
 	wrongKey := make([]byte, 32)
-	_, err = spake2.DecryptPhase(wrongKey, ciphertext)
-	if err != spake2.ErrDecryptionFailed {
+	_, err = DecryptPhase(wrongKey, ciphertext)
+	if err != ErrDecryptionFailed {
 		t.Fatalf("expected ErrDecryptionFailed, got %v", err)
+	}
+}
+
+// TestFinishRejectsInvalidElements uses the points python-spake2 rejects too.
+// Before the subgroup check, a peer could send small-order and mixed-order
+// points and have them accepted.
+func TestFinishRejectsInvalidElements(t *testing.T) {
+	tests := map[string]string{
+		"identity":      "0100000000000000000000000000000000000000000000000000000000000000",
+		"order 2":       "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+		"order 4":       "0000000000000000000000000000000000000000000000000000000000000000",
+		"order 8":       "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+		"mixed order":   "9599999999999999999999999999999999999999999999999999999999999999",
+		"non-canonical": "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+		"off the curve": "0200000000000000000000000000000000000000000000000000000000000000",
+	}
+	for name, h := range tests {
+		t.Run(name, func(t *testing.T) {
+			s, err := NewSPAKE2Symmetric([]byte("4-foo-bar"), []byte("app"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Start(); err != nil {
+				t.Fatal(err)
+			}
+			b, err := hex.DecodeString(h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Finish(append([]byte{'S'}, b...)); !errors.Is(err, ErrInvalidPoint) {
+				t.Fatalf("Finish = %v, want ErrInvalidPoint", err)
+			}
+		})
+	}
+}
+
+func TestExchangeIsSingleUse(t *testing.T) {
+	a, _ := NewSPAKE2Symmetric([]byte("pw"), []byte("app"))
+	b, _ := NewSPAKE2Symmetric([]byte("pw"), []byte("app"))
+	if _, err := a.Finish(make([]byte, 33)); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("Finish before Start = %v", err)
+	}
+	if _, err := a.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Start(); !errors.Is(err, ErrAlreadyStarted) {
+		t.Fatalf("second Start = %v", err)
+	}
+	msg, _ := b.Start()
+	if _, err := a.Finish(msg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Finish(msg); !errors.Is(err, ErrAlreadyFinished) {
+		t.Fatalf("second Finish = %v", err)
+	}
+}
+
+func TestDecryptPhaseRejectsShortAndTampered(t *testing.T) {
+	key := make([]byte, 32)
+	if _, err := DecryptPhase(key, make([]byte, 39)); !errors.Is(err, ErrCiphertextTooShort) {
+		t.Fatalf("short ciphertext = %v", err)
+	}
+	c, err := EncryptPhase(key, []byte("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range c {
+		bad := bytes.Clone(c)
+		bad[i] ^= 1
+		if _, err := DecryptPhase(key, bad); !errors.Is(err, ErrDecryptionFailed) {
+			t.Fatalf("flipped bit in byte %d: %v", i, err)
+		}
 	}
 }

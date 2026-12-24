@@ -1,3 +1,5 @@
+// Package chat exchanges lines of text over the mailbox connection of a
+// session.
 package chat
 
 import (
@@ -9,206 +11,199 @@ import (
 	"io"
 	"os"
 	"strings"
-	"sync"
+	"time"
 
+	"github.com/grunclepug/rig/tty"
 	"github.com/grunclepug/wormhole/internal/rendezvous"
+	"github.com/grunclepug/wormhole/internal/safe"
 )
 
-// Message represents a chat protocol frame exchanged over Wormhole.
-type Message struct {
-	Type string `json:"type"` // "chat" or "leave"
+// maxLine is the longest line that can be sent, in bytes.
+const maxLine = 1 << 20
+
+const (
+	typeChat  = "chat"
+	typeLeave = "leave"
+)
+
+type message struct {
+	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
 }
 
-// Options configures chat display and operation modes.
+// Options configures Run.
 type Options struct {
-	Silent      bool // Suppress banners, headers, and prefixes, outputting only raw messages to stdout
-	ReceiveOnly bool // One-way mode: only receive messages from peer, do not read from stdin
+	In          io.Reader
+	Out         io.Writer // the messages
+	Status      io.Writer // everything else
+	Silent      bool      // print nothing but the peer's messages
+	ReceiveOnly bool      // don't read In
 }
 
-// Run starts the interactive chat session, reading lines from in and writing peer messages to out.
-func Run(ctx context.Context, sess *rendezvous.Session, in io.Reader, out io.Writer, errOut io.Writer, opts Options) error {
-	if out == nil {
-		out = io.Discard
+type screen struct {
+	opts      Options
+	terminal  bool // Out is a terminal
+	echoed    bool // so is In, and it has already shown what the user typed
+	you, peer string
+}
+
+func newScreen(opts Options) *screen {
+	isTerminal := func(v any) bool {
+		f, ok := v.(*os.File)
+		return ok && tty.IsTerminal(f)
 	}
-	if errOut == nil {
-		errOut = io.Discard
+	s := &screen{opts: opts, terminal: isTerminal(opts.Out), you: "[you]  ", peer: "[peer] "}
+	s.echoed = s.terminal && isTerminal(opts.In)
+	if s.terminal && os.Getenv("NO_COLOR") == "" {
+		s.you = "\x1b[36m[you]\x1b[0m  "
+		s.peer = "\x1b[33m[peer]\x1b[0m "
+	}
+	return s
+}
+
+func (s *screen) received(text string) {
+	switch {
+	case !s.opts.Silent && s.terminal:
+		// Replace the line the user may be typing on.
+		fmt.Fprintf(s.opts.Out, "\r\x1b[2K%s%s\n", s.peer, safe.Line(text))
+	case !s.opts.Silent:
+		fmt.Fprintf(s.opts.Out, "%s%s\n", s.peer, safe.Line(text))
+	case s.terminal:
+		fmt.Fprintln(s.opts.Out, safe.Text(text))
+	default:
+		fmt.Fprintln(s.opts.Out, text)
+	}
+}
+
+func (s *screen) sent(text string) {
+	switch {
+	case s.opts.Silent:
+	case s.echoed:
+		// Replace what the user typed.
+		fmt.Fprintf(s.opts.Out, "\x1b[1A\x1b[2K\r%s%s\n", s.you, text)
+	default:
+		fmt.Fprintf(s.opts.Out, "%s%s\n", s.you, text)
+	}
+}
+
+func (s *screen) status(text string) {
+	if !s.opts.Silent {
+		fmt.Fprintln(s.opts.Status, text)
+	}
+}
+
+// Run chats until either side leaves or ctx ends. The user leaves with /quit,
+// /exit or the end of the input.
+func Run(ctx context.Context, sess *rendezvous.Session, opts Options) error {
+	s := newScreen(opts)
+	if opts.ReceiveOnly {
+		s.status("Connected. Messages from the other side appear here. Press Ctrl+C to leave.")
+	} else {
+		s.status("Connected. Type a message and press Enter to send it, or /quit to leave.")
 	}
 
-	if !opts.Silent {
-		if opts.ReceiveOnly {
-			fmt.Fprintln(errOut, "Listening for messages from peer (receive-only mode)...")
-			fmt.Fprintln(errOut, "Press Ctrl+C to exit.")
-			fmt.Fprintln(errOut, "----------------------------------------------------------")
-		} else {
-			fmt.Fprintln(errOut, "Connected to peer! Type messages and hit [Enter] to send.")
-			fmt.Fprintln(errOut, "Type /quit or /exit to leave the chat.")
-			fmt.Fprintln(errOut, "----------------------------------------------------------")
-		}
-	}
-
-	ctx, cancel := context.WithCancel(ctx)
+	recvCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	received := make(chan string)
+	recvErr := make(chan error, 1)
+	go func() { recvErr <- receive(recvCtx, sess, received) }()
 
-	isTerm := isTerminal(out)
-	useColor := isTerm && !opts.Silent && os.Getenv("NO_COLOR") == ""
-
-	youPrefix := "[you]  "
-	peerPrefix := "[peer] "
-	if useColor {
-		youPrefix = "\033[36m[you]\033[0m  "
-		peerPrefix = "\033[33m[peer]\033[0m "
+	var lines <-chan string
+	var readErr <-chan error
+	if !opts.ReceiveOnly {
+		lines, readErr = readLines(recvCtx, opts.In)
 	}
 
-	var wg sync.WaitGroup
-	var sendErr, recvErr error
-	var once sync.Once
-
-	stop := func(err error) {
-		once.Do(func() {
-			if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, io.EOF) {
-				recvErr = err
+	for {
+		select {
+		case text := <-received:
+			s.received(text)
+		case err := <-recvErr:
+			if ctx.Err() != nil {
+				leave(ctx, sess)
+				return ctx.Err()
 			}
-			cancel()
-		})
-	}
-
-	// Receive loop
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			data, err := sess.ReceiveAppMessage(ctx)
 			if err != nil {
-				if ctx.Err() == nil {
-					if !opts.Silent {
-						if isTerm {
-							fmt.Fprint(errOut, "\r\033[2K")
-						}
-						fmt.Fprintln(errOut, "[Peer disconnected]")
-					}
-					stop(err)
-				}
-				return
+				return err
 			}
-
-			var msg Message
-			if err := json.Unmarshal(data, &msg); err != nil {
+			s.status("The other side left.")
+			return nil
+		case text := <-lines:
+			if cmd := strings.TrimSpace(text); cmd == "/quit" || cmd == "/exit" {
+				return leave(ctx, sess)
+			}
+			if strings.TrimSpace(text) == "" && !opts.Silent {
 				continue
 			}
-
-			switch msg.Type {
-			case "leave":
-				if !opts.Silent {
-					if isTerm {
-						fmt.Fprint(errOut, "\r\033[2K")
-					}
-					fmt.Fprintln(errOut, "[Peer left the chat]")
-				}
-				stop(nil)
-				return
-			case "chat":
-				if opts.Silent {
-					fmt.Fprintln(out, msg.Text)
-				} else {
-					if isTerm {
-						fmt.Fprintf(out, "\r\033[2K%s%s\n", peerPrefix, msg.Text)
-					} else {
-						fmt.Fprintf(out, "%s%s\n", peerPrefix, msg.Text)
-					}
-				}
+			if err := send(ctx, sess, message{Type: typeChat, Text: text}); err != nil {
+				return err
 			}
+			s.sent(text)
+		case err := <-readErr:
+			return errors.Join(err, leave(ctx, sess))
 		}
-	}()
-
-	if !opts.ReceiveOnly {
-		// Input / Send loop
-		linesChan := make(chan string)
-		go func() {
-			scanner := bufio.NewScanner(in)
-			for scanner.Scan() {
-				select {
-				case linesChan <- scanner.Text():
-				case <-ctx.Done():
-					return
-				}
-			}
-			close(linesChan)
-		}()
-
-		for {
-			select {
-			case <-ctx.Done():
-				goto done
-			case line, ok := <-linesChan:
-				if !ok {
-					// in reached EOF (e.g. Ctrl+D)
-					leaveMsg, _ := json.Marshal(Message{Type: "leave"})
-					_ = sess.SendAppMessage(ctx, leaveMsg)
-					stop(nil)
-					goto done
-				}
-
-				trimmed := strings.TrimSpace(line)
-				if trimmed == "" {
-					continue
-				}
-
-				if trimmed == "/quit" || trimmed == "/exit" {
-					leaveMsg, _ := json.Marshal(Message{Type: "leave"})
-					_ = sess.SendAppMessage(ctx, leaveMsg)
-					if !opts.Silent {
-						if isTerm {
-							fmt.Fprint(errOut, "\033[1A\033[2K\r")
-						}
-						fmt.Fprintln(errOut, "Leaving chat...")
-					}
-					stop(nil)
-					goto done
-				}
-
-				chatMsg, _ := json.Marshal(Message{Type: "chat", Text: line})
-				if err := sess.SendAppMessage(ctx, chatMsg); err != nil {
-					sendErr = err
-					stop(err)
-					goto done
-				}
-				if !opts.Silent {
-					if isTerm {
-						fmt.Fprintf(out, "\033[1A\033[2K\r%s%s\n", youPrefix, line)
-					} else {
-						fmt.Fprintf(out, "%s%s\n", youPrefix, line)
-					}
-				}
-			}
-		}
-	} else {
-		// In ReceiveOnly mode, wait until peer leaves or context is canceled
-		<-ctx.Done()
 	}
-
-done:
-	cancel()
-	_ = sess.Close(context.Background(), "happy")
-	wg.Wait()
-
-	if sendErr != nil && !errors.Is(sendErr, context.Canceled) {
-		return fmt.Errorf("sending chat: %w", sendErr)
-	}
-	if recvErr != nil && !errors.Is(recvErr, context.Canceled) {
-		return fmt.Errorf("receiving chat: %w", recvErr)
-	}
-	return nil
 }
 
-func isTerminal(w any) bool {
-	f, ok := w.(*os.File)
-	if !ok {
-		return false
-	}
-	fi, err := f.Stat()
+func send(ctx context.Context, sess *rendezvous.Session, m message) error {
+	data, err := json.Marshal(m)
 	if err != nil {
-		return false
+		return err
 	}
-	return (fi.Mode() & os.ModeCharDevice) != 0
+	return sess.SendAppMessage(ctx, data)
+}
+
+// leave tells the peer that we are going, even if that is because ctx ended.
+func leave(ctx context.Context, sess *rendezvous.Session) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	return send(ctx, sess, message{Type: typeLeave})
+}
+
+// receive passes on the peer's messages. It returns nil when the peer leaves.
+func receive(ctx context.Context, sess *rendezvous.Session, out chan<- string) error {
+	for {
+		data, err := sess.ReceiveAppMessage(ctx)
+		if err != nil {
+			return err
+		}
+		var m message
+		if err := json.Unmarshal(data, &m); err != nil {
+			return fmt.Errorf("the other side sent something unexpected: %w", err)
+		}
+		switch m.Type {
+		case typeLeave:
+			return nil
+		case typeChat:
+			select {
+			case out <- m.Text:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+}
+
+// readLines reads r line by line until it ends, and then reports how. Nothing
+// can interrupt a read from a terminal, so its goroutine may outlive ctx.
+func readLines(ctx context.Context, r io.Reader) (<-chan string, <-chan error) {
+	lines := make(chan string)
+	done := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(r)
+		scanner.Buffer(nil, maxLine)
+		for scanner.Scan() {
+			select {
+			case lines <- scanner.Text():
+			case <-ctx.Done():
+				return
+			}
+		}
+		err := scanner.Err()
+		if errors.Is(err, bufio.ErrTooLong) {
+			err = fmt.Errorf("can't send a line longer than %d MiB", maxLine>>20)
+		}
+		done <- err
+	}()
+	return lines, done
 }

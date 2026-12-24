@@ -1,3 +1,5 @@
+// Package tunnel carries TCP connections over a wormhole. One side, the host,
+// connects them to a target it chose. The other side, the client, opens them.
 package tunnel
 
 import (
@@ -7,202 +9,247 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
-	"strings"
+	"strconv"
 	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/grunclepug/wormhole/internal/bridge"
 	"github.com/grunclepug/wormhole/internal/rendezvous"
 	"github.com/grunclepug/wormhole/internal/transit"
 	"github.com/hashicorp/yamux"
 )
 
-// ConnectTransit establishes an encrypted, authenticated full-duplex RecordPipe between two peers.
-func ConnectTransit(ctx context.Context, sess *rendezvous.Session, role transit.Role, transitRelay string) (*transit.RecordPipe, error) {
-	transitKey, err := sess.DeriveKey(rendezvous.DefaultAppID+"/tunnel-key", 32)
-	if err != nil {
-		return nil, fmt.Errorf("deriving transit key: %w", err)
-	}
+const dialTimeout = 10 * time.Second
 
-	ts, err := transit.NewTransit(role, transitKey, sess.Side(), transitRelay)
-	if err != nil {
-		return nil, fmt.Errorf("creating transit: %w", err)
-	}
-	if err := ts.StartListener(); err != nil {
-		return nil, fmt.Errorf("starting transit listener: %w", err)
-	}
-	defer ts.CloseListener()
+// stallTimeout is how long the peer may leave us waiting to send on a
+// connection it has already finished its own side of.
+var stallTimeout = 2 * time.Minute
 
-	// Exchange hints
-	hints := ts.GetConnectionHints()
-	hintsPayload, err := json.Marshal(map[string]any{
-		"transit": hints,
-	})
+// ErrPeerLeft means the other side ended the tunnel.
+var ErrPeerLeft = errors.New("the other side closed the tunnel")
+
+// Address completes the address of a port. Without a host, that is this
+// machine only, never all of its interfaces.
+func Address(s string) (string, error) {
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		if _, numErr := strconv.Atoi(s); numErr != nil {
+			return "", fmt.Errorf("%q is neither a port nor <host>:<port>", s)
+		}
+		host, port = "", s
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return "", fmt.Errorf("%q: the port must be a number up to 65535", s)
+	}
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+// IsLoopback tells whether only this machine can reach addr.
+func IsLoopback(addr net.Addr) bool {
+	tcp, ok := addr.(*net.TCPAddr)
+	return ok && tcp.IP.IsLoopback()
+}
+
+// Tunnel is an open connection to the other side.
+type Tunnel struct {
+	mux    *yamux.Session
+	ctx    context.Context // done once the connection is gone
+	cancel context.CancelFunc
+	conns  sync.WaitGroup
+}
+
+// Host connects to the client. Follow it with Forward.
+func Host(ctx context.Context, sess *rendezvous.Session, opts transit.Options) (*Tunnel, error) {
+	return connect(ctx, sess, transit.RoleSender, opts, yamux.Server)
+}
+
+// Join connects to the host. Follow it with Listen or Pipe.
+func Join(ctx context.Context, sess *rendezvous.Session, opts transit.Options) (*Tunnel, error) {
+	return connect(ctx, sess, transit.RoleReceiver, opts, yamux.Client)
+}
+
+type hintsMessage struct {
+	Transit transit.Hints `json:"transit"`
+}
+
+func connect(ctx context.Context, sess *rendezvous.Session, role transit.Role, opts transit.Options,
+	start func(io.ReadWriteCloser, *yamux.Config) (*yamux.Session, error)) (*Tunnel, error) {
+	key, err := sess.DeriveKey(rendezvous.DefaultAppID+"/tunnel-key", 32)
+	if err != nil {
+		return nil, err
+	}
+	tr, err := transit.New(role, key, sess.Side(), opts)
+	if err != nil {
+		return nil, err
+	}
+	defer tr.Close()
+
+	data, err := json.Marshal(hintsMessage{tr.Hints()})
+	if err != nil {
+		return nil, err
+	}
+	if err := sess.SendAppMessage(ctx, data); err != nil {
+		return nil, err
+	}
+	if data, err = sess.ReceiveAppMessage(ctx); err != nil {
+		return nil, err
+	}
+	var peer hintsMessage
+	if err := json.Unmarshal(data, &peer); err != nil {
+		return nil, fmt.Errorf("the other side sent something unexpected: %w", err)
+	}
+	tr.AddPeerHints(peer.Transit)
+	pipe, err := tr.Connect(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := sess.SendAppMessage(ctx, hintsPayload); err != nil {
-		return nil, fmt.Errorf("sending hints: %w", err)
-	}
-
-	peerMsgBytes, err := sess.ReceiveAppMessage(ctx)
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	// A busy slow line can hold up a keepalive for a while.
+	cfg.ConnectionWriteTimeout = 30 * time.Second
+	// This would cut off replies that take longer than it after a client has
+	// finished its request. See stream for what we do instead.
+	cfg.StreamCloseTimeout = 0
+	mux, err := start(pipe, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("receiving peer hints: %w", err)
+		pipe.Close()
+		return nil, err
 	}
-
-	var raw map[string]any
-	if err := json.Unmarshal(peerMsgBytes, &raw); err != nil {
-		return nil, fmt.Errorf("decoding peer hints: %w", err)
-	}
-
-	if tr, ok := raw["transit"].(map[string]any); ok {
-		if peerHints, ok := tr["hints-v1"].([]any); ok {
-			ts.AddPeerHints(peerHints)
-		}
-	}
-
-	pipe, err := ts.Connect(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("transit connection failed: %w", err)
-	}
-
-	return pipe, nil
+	t := &Tunnel{mux: mux}
+	t.ctx, t.cancel = context.WithCancel(context.Background())
+	go func() {
+		<-mux.CloseChan()
+		t.cancel()
+	}()
+	return t, nil
 }
 
-// ServeTarget accepts incoming streams from the yamux session and forwards them to targetAddr.
-func ServeTarget(ctx context.Context, ySession *yamux.Session, targetAddr string, logWriter io.Writer) error {
-	// Normalize target address (e.g. "3000" -> "127.0.0.1:3000")
-	if !strings.Contains(targetAddr, ":") {
-		targetAddr = "127.0.0.1:" + targetAddr
-	}
+// Close ends the tunnel and every connection in it.
+func (t *Tunnel) Close() {
+	_ = t.mux.Close()
+	t.cancel()
+	t.conns.Wait()
+}
 
-	if logWriter != nil {
-		fmt.Fprintf(logWriter, "Forwarding tunnel streams to %s\n", targetAddr)
+// ended explains why the tunnel stopped working.
+func ended(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
+	return ErrPeerLeft
+}
 
+// Forward connects whatever the client opens to target, until ctx ends or the
+// client leaves. The client can reach nothing but target.
+func (t *Tunnel) Forward(ctx context.Context, target string, status io.Writer) error {
+	defer t.Close()
 	for {
-		stream, err := ySession.AcceptStream()
+		s, err := t.mux.AcceptStreamWithContext(ctx)
 		if err != nil {
-			select {
-			case <-ctx.Done():
-				return nil
-			default:
-				if errors.Is(err, io.EOF) || strings.Contains(err.Error(), "session shutdown") {
-					return nil
-				}
-				return err
-			}
+			return ended(ctx)
 		}
-
-		go func(str net.Conn) {
-			defer str.Close()
-			var d net.Dialer
-			targetConn, err := d.DialContext(ctx, "tcp", targetAddr)
+		t.conns.Go(func() {
+			dialer := net.Dialer{Timeout: dialTimeout}
+			conn, err := dialer.DialContext(t.ctx, "tcp", target)
 			if err != nil {
-				if logWriter != nil {
-					fmt.Fprintf(logWriter, "Failed to connect to local target %s: %v\n", targetAddr, err)
+				s.Close()
+				if t.ctx.Err() == nil {
+					fmt.Fprintf(status, "The other side tried to connect: %v\n", err)
 				}
 				return
 			}
-			defer targetConn.Close()
-
-			BridgeConns(str, targetConn)
-		}(stream)
+			t.join(conn, s)
+		})
 	}
 }
 
-// ServeListener listens on localAddr and forwards incoming TCP connections through yamux streams.
-func ServeListener(ctx context.Context, ySession *yamux.Session, localAddr string, logWriter io.Writer) error {
-	// Normalize local address (e.g. "8080" -> "127.0.0.1:8080")
-	if !strings.Contains(localAddr, ":") {
-		localAddr = "127.0.0.1:" + localAddr
-	}
-
-	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "tcp", localAddr)
-	if err != nil {
-		return fmt.Errorf("listen on %s: %w", localAddr, err)
-	}
+// Listen passes connections to ln through the tunnel, until ctx ends or the
+// host leaves. It closes ln.
+func (t *Tunnel) Listen(ctx context.Context, ln net.Listener) error {
+	defer t.Close()
 	defer ln.Close()
-
-	if logWriter != nil {
-		fmt.Fprintf(logWriter, "Listening on %s (forwarding across tunnel)...\n", ln.Addr().String())
-	}
-
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
+	stop := context.AfterFunc(t.ctx, func() { ln.Close() })
+	defer stop()
+	stopCtx := context.AfterFunc(ctx, func() { ln.Close() })
+	defer stopCtx()
 
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			select {
-			case <-ctx.Done():
-				return nil
-			default:
-				return err
+			if ctx.Err() == nil && t.ctx.Err() == nil {
+				return fmt.Errorf("accepting connections: %w", err)
 			}
+			return ended(ctx)
 		}
-
-		go func(c net.Conn) {
-			defer c.Close()
-			stream, err := ySession.OpenStream()
+		t.conns.Go(func() {
+			s, err := t.mux.OpenStream()
 			if err != nil {
-				if logWriter != nil {
-					fmt.Fprintf(logWriter, "Failed to open tunnel stream: %v\n", err)
-				}
+				conn.Close()
 				return
 			}
-			defer stream.Close()
-
-			BridgeConns(c, stream)
-		}(conn)
+			t.join(conn, s)
+		})
 	}
 }
 
-// BridgeStdio connects os.Stdin and os.Stdout to a single yamux stream (for ProxyCommand mode).
-func BridgeStdio(ctx context.Context, ySession *yamux.Session) error {
-	stream, err := ySession.OpenStream()
+// Pipe opens one connection through the tunnel and joins it to in and out. It
+// returns when the target has finished sending.
+func (t *Tunnel) Pipe(ctx context.Context, in io.Reader, out io.Writer) error {
+	defer t.Close()
+	stop := context.AfterFunc(ctx, func() { t.mux.Close() })
+	defer stop()
+
+	s, err := t.mux.OpenStream()
 	if err != nil {
-		return fmt.Errorf("opening tunnel stream for stdio: %w", err)
+		return ended(ctx)
 	}
-	defer stream.Close()
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// Stdin -> stream
+	// Nothing can interrupt a read from in, so this may outlive us.
 	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(stream, os.Stdin)
-		_ = stream.Close()
+		_, _ = io.Copy(s, in)
+		s.Close()
 	}()
-
-	// stream -> Stdout
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(os.Stdout, stream)
-	}()
-
-	wg.Wait()
-	return nil
+	if _, err := io.Copy(out, s); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
-// BridgeConns bi-directionally copies between two streams until both close.
-func BridgeConns(c1, c2 net.Conn) {
-	var wg sync.WaitGroup
-	wg.Add(2)
+func (t *Tunnel) join(conn net.Conn, s *yamux.Stream) {
+	stop := context.AfterFunc(t.ctx, func() { conn.Close() })
+	defer stop()
+	bridge.Join(conn, &stream{Stream: s})
+}
 
-	pipe := func(dst, src net.Conn) {
-		defer wg.Done()
-		defer dst.Close()
-		defer src.Close()
-		_, _ = io.Copy(dst, src)
+// stream notices when the peer has lost interest in it. yamux can't tell us
+// that the peer stopped reading, so an aborted download would block its sender
+// for as long as the tunnel lasts. A peer that has finished sending must
+// therefore keep reading.
+type stream struct {
+	*yamux.Stream
+	peerDone atomic.Bool
+}
+
+func (s *stream) Read(p []byte) (int, error) {
+	n, err := s.Stream.Read(p)
+	if err != nil {
+		s.peerDone.Store(true)
+		s.extend()
 	}
+	return n, err
+}
 
-	go pipe(c1, c2)
-	go pipe(c2, c1)
+func (s *stream) Write(p []byte) (int, error) {
+	if s.peerDone.Load() {
+		s.extend()
+	}
+	return s.Stream.Write(p)
+}
 
-	wg.Wait()
+func (s *stream) extend() {
+	_ = s.SetWriteDeadline(time.Now().Add(stallTimeout))
 }

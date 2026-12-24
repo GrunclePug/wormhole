@@ -1,128 +1,77 @@
 package rendezvous
 
-import (
-	"encoding/json"
-)
+import "encoding/json"
 
-// DefaultRelayURL is the canonical public Mailbox relay server.
+// DefaultRelayURL is the public mailbox server the reference client uses.
 const DefaultRelayURL = "wss://relay.magic-wormhole.io/v1"
 
-// DefaultAppID is the canonical application ID for the text-or-file transfer CLI.
+// DefaultAppID is the application ID of the reference file-transfer client.
 const DefaultAppID = "lothar.com/wormhole/text-or-file-xfer"
 
-// BaseMessage represents any message with a "type" field.
-type BaseMessage struct {
-	Type string `json:"type"`
-}
+// Client-to-server messages.
 
-// Client-to-Server messages:
-
-type BindMsg struct {
+type bindMsg struct {
 	Type  string `json:"type"`
 	AppID string `json:"appid"`
 	Side  string `json:"side"`
 }
 
-func NewBindMsg(appID, side string) BindMsg {
-	return BindMsg{
-		Type:  "bind",
-		AppID: appID,
-		Side:  side,
-	}
-}
-
-type AllocateMsg struct {
+type allocateMsg struct {
 	Type string `json:"type"`
 }
 
-type ClaimMsg struct {
+type claimMsg struct {
 	Type      string `json:"type"`
 	Nameplate string `json:"nameplate"`
 }
 
-type ReleaseMsg struct {
-	Type      string `json:"type"`
-	Nameplate string `json:"nameplate,omitempty"`
-}
-
-type OpenMsg struct {
-	Type    string `json:"type"`
-	Mailbox string `json:"mailbox"`
-}
-
-type AddMsg struct {
-	Type  string `json:"type"`
-	Phase string `json:"phase"`
-	Body  string `json:"body"` // hex-encoded body
-	ID    string `json:"id,omitempty"`
-}
-
-type CloseMsg struct {
-	Type    string `json:"type"`
-	Mailbox string `json:"mailbox,omitempty"`
-	Mood    string `json:"mood,omitempty"`
-}
-
-type PingMsg struct {
-	Type string `json:"type"`
-	Ping int    `json:"ping"`
-}
-
-// Server-to-Client messages:
-
-type WelcomeMsg struct {
-	Type    string         `json:"type"`
-	Welcome map[string]any `json:"welcome"`
-}
-
-type AllocatedMsg struct {
+type releaseMsg struct {
 	Type      string `json:"type"`
 	Nameplate string `json:"nameplate"`
 }
 
-type ClaimedMsg struct {
+type openMsg struct {
 	Type    string `json:"type"`
 	Mailbox string `json:"mailbox"`
 }
 
-type ReleasedMsg struct {
-	Type string `json:"type"`
-}
-
-type MessageMsg struct {
+type addMsg struct {
 	Type  string `json:"type"`
-	Side  string `json:"side"`
 	Phase string `json:"phase"`
-	Body  string `json:"body"` // hex-encoded body
+	Body  string `json:"body"` // hex
 	ID    string `json:"id"`
 }
 
-type ClosedMsg struct {
-	Type string `json:"type"`
+type closeMsg struct {
+	Type    string `json:"type"`
+	Mailbox string `json:"mailbox,omitempty"`
+	Mood    string `json:"mood"`
 }
 
-type AckMsg struct {
-	Type string `json:"type"`
-	ID   string `json:"id"`
+// serverMsg holds the fields this client uses from any server-to-client message.
+type serverMsg struct {
+	Type      string          `json:"type"`
+	Welcome   json.RawMessage `json:"welcome"`
+	Nameplate string          `json:"nameplate"`
+	Mailbox   string          `json:"mailbox"`
+	Side      string          `json:"side"`
+	Phase     string          `json:"phase"`
+	Body      string          `json:"body"` // hex
+	Error     string          `json:"error"`
 }
 
-type PongMsg struct {
-	Type string `json:"type"`
-	Pong int    `json:"pong"`
+// peerMessage is one mailbox message from the other side.
+type peerMessage struct {
+	side string
+	body string // hex
 }
 
-type ErrorMsg struct {
-	Type  string          `json:"type"`
-	Error string          `json:"error"`
-	Orig  json.RawMessage `json:"orig,omitempty"`
+// pakePayload is the body of phase "pake".
+type pakePayload struct {
+	PakeV1 string `json:"pake_v1"` // hex
 }
 
-// PakePayload is the body payload exchanged during phase "pake".
-type PakePayload struct {
-	PakeV1 string `json:"pake_v1"` // hex-encoded SPAKE2 message
-}
-
-// VersionPayload is the decrypted body payload exchanged during phase "version".
-type VersionPayload struct {
-	AppVersions map[string]any `json:"app_versions,omitempty"`
+// versionPayload is the encrypted body of phase "version".
+type versionPayload struct {
+	AppVersions map[string]any `json:"app_versions"`
 }

@@ -1,321 +1,207 @@
-package transit_test
+package transit
 
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
+	"encoding/json"
 	"io"
 	"net"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/grunclepug/wormhole/internal/transit"
+	"github.com/grunclepug/wormhole/internal/relay/relaytest"
 )
 
-func TestRecordPipeFraming(t *testing.T) {
-	sendKey := make([]byte, 32)
-	receiveKey := make([]byte, 32)
-	_, _ = io.ReadFull(rand.Reader, sendKey)
-	_, _ = io.ReadFull(rand.Reader, receiveKey)
+const (
+	senderSide   = "aaaaaaaaaaaaaaaa"
+	receiverSide = "bbbbbbbbbbbbbbbb"
+	loopback     = "127.0.0.1:0"
+	deadRelay    = "tcp:127.0.0.1:1"
+)
 
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-
-	senderPipe, err := transit.NewRecordPipe(c1, sendKey, receiveKey)
+func newPair(t *testing.T, senderOpts, receiverOpts Options) (s, r *Transit) {
+	t.Helper()
+	s, err := New(RoleSender, keyA, senderSide, senderOpts)
 	if err != nil {
-		t.Fatalf("sender NewRecordPipe failed: %v", err)
+		t.Fatal(err)
 	}
-
-	receiverPipe, err := transit.NewRecordPipe(c2, receiveKey, sendKey)
+	t.Cleanup(s.Close)
+	r, err = New(RoleReceiver, keyA, receiverSide, receiverOpts)
 	if err != nil {
-		t.Fatalf("receiver NewRecordPipe failed: %v", err)
+		t.Fatal(err)
 	}
-
-	testPayload := []byte("Testing transit record framing and encryption!")
-
-	go func() {
-		if err := senderPipe.SendRecord(testPayload); err != nil {
-			t.Errorf("SendRecord failed: %v", err)
-		}
-	}()
-
-	received, err := receiverPipe.ReceiveRecord()
-	if err != nil {
-		t.Fatalf("ReceiveRecord failed: %v", err)
-	}
-
-	if !bytes.Equal(received, testPayload) {
-		t.Fatalf("received record mismatch: %s != %s", received, testPayload)
-	}
-
-	// Test sequential second record
-	secondPayload := []byte("Second sequential record with incremented nonce")
-	go func() {
-		if err := senderPipe.SendRecord(secondPayload); err != nil {
-			t.Errorf("SendRecord (2) failed: %v", err)
-		}
-	}()
-
-	received2, err := receiverPipe.ReceiveRecord()
-	if err != nil {
-		t.Fatalf("ReceiveRecord (2) failed: %v", err)
-	}
-	if !bytes.Equal(received2, secondPayload) {
-		t.Fatalf("received record (2) mismatch: %s != %s", received2, secondPayload)
-	}
+	t.Cleanup(r.Close)
+	return s, r
 }
 
-func TestRecordPipeStreaming(t *testing.T) {
-	sendKey := make([]byte, 32)
-	receiveKey := make([]byte, 32)
-	_, _ = io.ReadFull(rand.Reader, sendKey)
-	_, _ = io.ReadFull(rand.Reader, receiveKey)
-
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-
-	senderPipe, _ := transit.NewRecordPipe(c1, sendKey, receiveKey)
-	receiverPipe, _ := transit.NewRecordPipe(c2, receiveKey, sendKey)
-
-	// Stream 256 KiB of test data
-	testData := make([]byte, 256*1024)
-	_, _ = io.ReadFull(rand.Reader, testData)
-
-	var senderHash, receiverHash []byte
-	var sendErr, recvErr error
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-
+func connect(ctx context.Context, tr *Transit) <-chan *RecordPipe {
+	ch := make(chan *RecordPipe, 1)
 	go func() {
-		defer wg.Done()
-		senderHash, sendErr = senderPipe.StreamFrom(bytes.NewReader(testData), 16*1024, nil)
+		p, _ := tr.Connect(ctx)
+		ch <- p
 	}()
-
-	var receivedBuf bytes.Buffer
-	go func() {
-		defer wg.Done()
-		receiverHash, recvErr = receiverPipe.StreamTo(&receivedBuf, int64(len(testData)), nil)
-	}()
-
-	wg.Wait()
-
-	if sendErr != nil {
-		t.Fatalf("StreamFrom failed: %v", sendErr)
-	}
-	if recvErr != nil {
-		t.Fatalf("StreamTo failed: %v", recvErr)
-	}
-
-	if !bytes.Equal(senderHash, receiverHash) {
-		t.Fatalf("stream hashes differed: %x != %x", senderHash, receiverHash)
-	}
-
-	if !bytes.Equal(receivedBuf.Bytes(), testData) {
-		t.Fatalf("streamed data does not match original data")
-	}
+	return ch
 }
 
-func TestDirectTransitNegotiation(t *testing.T) {
-	transitKey := make([]byte, 32)
-	_, _ = io.ReadFull(rand.Reader, transitKey)
-
-	sender, err := transit.NewTransit(transit.RoleSender, transitKey, "side-sender", "")
-	if err != nil {
-		t.Fatalf("NewTransit sender failed: %v", err)
-	}
-	receiver, err := transit.NewTransit(transit.RoleReceiver, transitKey, "side-receiver", "")
-	if err != nil {
-		t.Fatalf("NewTransit receiver failed: %v", err)
-	}
-
-	if err := sender.StartListener(); err != nil {
-		t.Fatalf("sender StartListener failed: %v", err)
-	}
-	if err := receiver.StartListener(); err != nil {
-		t.Fatalf("receiver StartListener failed: %v", err)
-	}
-
-	senderHints := sender.GetConnectionHints()
-	receiverHints := receiver.GetConnectionHints()
-
-	sender.AddPeerHints(receiverHints.Hints)
-	receiver.AddPeerHints(senderHints.Hints)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func checkConnects(t *testing.T, s, r *Transit) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-
-	var senderPipe, receiverPipe *transit.RecordPipe
-	var senderErr, receiverErr error
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		defer wg.Done()
-		senderPipe, senderErr = sender.Connect(ctx)
-	}()
-
-	go func() {
-		defer wg.Done()
-		receiverPipe, receiverErr = receiver.Connect(ctx)
-	}()
-
-	wg.Wait()
-
-	if senderErr != nil {
-		t.Fatalf("sender Connect failed: %v", senderErr)
+	cs, cr := connect(ctx, s), connect(ctx, r)
+	ps, pr := <-cs, <-cr
+	if ps == nil || pr == nil {
+		t.Fatalf("not connected: sender %v, receiver %v", ps != nil, pr != nil)
 	}
-	if receiverErr != nil {
-		t.Fatalf("receiver Connect failed: %v", receiverErr)
-	}
-	defer senderPipe.Close()
-	defer receiverPipe.Close()
-
-	// Verify data can flow through the negotiated direct connection
-	testMsg := []byte("Direct TCP Transit succeeded!")
-	go func() {
-		_ = senderPipe.SendRecord(testMsg)
-	}()
-
-	rec, err := receiverPipe.ReceiveRecord()
-	if err != nil {
-		t.Fatalf("receiver ReceiveRecord failed: %v", err)
-	}
-	if !bytes.Equal(rec, testMsg) {
-		t.Fatalf("received message mismatch: %s != %s", rec, testMsg)
+	defer ps.Close()
+	defer pr.Close()
+	for _, d := range []struct{ from, to *RecordPipe }{{ps, pr}, {pr, ps}} {
+		go d.from.SendRecord([]byte("hello"))
+		if got, err := d.to.ReceiveRecord(); err != nil || string(got) != "hello" {
+			t.Fatalf("got %q, %v", got, err)
+		}
 	}
 }
 
-// TestRelayTransitNegotiation tests negotiation fallback when direct connections are disabled or fail.
-func TestRelayTransitNegotiation(t *testing.T) {
-	// 1. Mock TCP Transit Relay Server
-	relayListener, err := net.Listen("tcp", "127.0.0.1:0")
+// overTheWire sends hints through JSON, as they would travel.
+func overTheWire(t *testing.T, h Hints) (out Hints) {
+	t.Helper()
+	data, err := json.Marshal(h)
 	if err != nil {
-		t.Fatalf("mock relay listen: %v", err)
+		t.Fatal(err)
 	}
-	defer relayListener.Close()
-
-	type relayPeer struct {
-		conn net.Conn
-		side string
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
 	}
-	var relayMu sync.Mutex
-	relayWaiters := make(map[string]relayPeer) // token -> peer
+	return out
+}
 
-	go func() {
-		for {
-			conn, err := relayListener.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				buf := make([]byte, 1024)
-				n, err := c.Read(buf)
-				if err != nil {
-					c.Close()
-					return
-				}
-				line := string(buf[:n])
-				// Format: please relay <token> for side <side>\n
-				if !strings.HasPrefix(line, "please relay ") {
-					c.Close()
-					return
-				}
-				parts := strings.Fields(line)
-				if len(parts) < 5 {
-					c.Close()
-					return
-				}
-				token := parts[2]
-				side := parts[4]
+func TestConnectDirect(t *testing.T) {
+	opts := Options{Relay: deadRelay, Listen: loopback}
+	s, r := newPair(t, opts, opts)
+	s.AddPeerHints(overTheWire(t, r.Hints()))
+	r.AddPeerHints(overTheWire(t, s.Hints()))
+	checkConnects(t, s, r)
+}
 
-				relayMu.Lock()
-				peer, exists := relayWaiters[token]
-				if !exists {
-					relayWaiters[token] = relayPeer{conn: c, side: side}
-					relayMu.Unlock()
-					return
-				}
-				delete(relayWaiters, token)
-				relayMu.Unlock()
+func TestConnectDirectOneWay(t *testing.T) {
+	opts := Options{Relay: deadRelay, Listen: loopback}
+	s, r := newPair(t, opts, opts)
+	r.AddPeerHints(overTheWire(t, s.Hints())) // only the receiver can dial
+	checkConnects(t, s, r)
+}
 
-				// Wire both peers together after sending "ok\n"
-				_, _ = c.Write([]byte("ok\n"))
-				_, _ = peer.conn.Write([]byte("ok\n"))
+func TestConnectThroughRelay(t *testing.T) {
+	_, relay := relaytest.Start(t)
+	opts := Options{Relay: relay, Listen: loopback}
+	s, r := newPair(t, opts, opts)
+	checkConnects(t, s, r)
+}
 
-				go func() {
-					defer c.Close()
-					defer peer.conn.Close()
-					_, _ = io.Copy(c, peer.conn)
-				}()
-				go func() {
-					defer c.Close()
-					defer peer.conn.Close()
-					_, _ = io.Copy(peer.conn, c)
-				}()
-			}(conn)
+// TestConnectThroughDifferentRelays: a side used to try only the peer's relay,
+// so two sides with different ones waited in different places.
+func TestConnectThroughDifferentRelays(t *testing.T) {
+	_, relay := relaytest.Start(t)
+	s, r := newPair(t, Options{Relay: relay, Listen: loopback}, Options{Relay: deadRelay, Listen: loopback})
+	s.listener.Close()
+	r.listener.Close()
+	s.direct, r.direct = nil, nil
+	s.AddPeerHints(overTheWire(t, r.Hints()))
+	r.AddPeerHints(overTheWire(t, s.Hints()))
+	checkConnects(t, s, r)
+}
+
+// TestStrangersDontGetIn: the listener is open to the network, so others can
+// connect to it. They must neither win nor block the real peer.
+func TestStrangersDontGetIn(t *testing.T) {
+	opts := Options{Relay: deadRelay, Listen: loopback}
+	s, r := newPair(t, opts, opts)
+	for _, say := range []string{"", "GET / HTTP/1.0\r\n\r\n" + strings.Repeat("x", 100),
+		"transit receiver " + strings.Repeat("0", 64) + " ready\n\n"} {
+		conn, err := net.Dial("tcp", s.listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
-
-	transitKey := make([]byte, 32)
-	_, _ = io.ReadFull(rand.Reader, transitKey)
-
-	relayAddr := "tcp:" + relayListener.Addr().String()
-
-	sender, _ := transit.NewTransit(transit.RoleSender, transitKey, "sender-12345678", relayAddr)
-	receiver, _ := transit.NewTransit(transit.RoleReceiver, transitKey, "receiver-12345678", relayAddr)
-
-	// Neither side starts local listener (forcing relay connection)
-	senderHints := sender.GetConnectionHints()
-	receiverHints := receiver.GetConnectionHints()
-
-	sender.AddPeerHints(receiverHints.Hints)
-	receiver.AddPeerHints(senderHints.Hints)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	var senderPipe, receiverPipe *transit.RecordPipe
-	var senderErr, receiverErr error
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	go func() {
-		defer wg.Done()
-		senderPipe, senderErr = sender.Connect(ctx)
-	}()
-
-	go func() {
-		defer wg.Done()
-		receiverPipe, receiverErr = receiver.Connect(ctx)
-	}()
-
-	wg.Wait()
-
-	if senderErr != nil {
-		t.Fatalf("sender Connect via relay failed: %v", senderErr)
+		defer conn.Close()
+		io.WriteString(conn, say)
 	}
-	if receiverErr != nil {
-		t.Fatalf("receiver Connect via relay failed: %v", receiverErr)
-	}
-	defer senderPipe.Close()
-	defer receiverPipe.Close()
+	r.AddPeerHints(overTheWire(t, s.Hints()))
+	checkConnects(t, s, r)
+}
 
-	// Verify data flows cleanly through the relay
-	testMsg := []byte("Relay Transit connection succeeded!")
-	go func() {
-		_ = senderPipe.SendRecord(testMsg)
-	}()
-
-	rec, err := receiverPipe.ReceiveRecord()
-	if err != nil {
-		t.Fatalf("ReceiveRecord via relay failed: %v", err)
+// TestFailedWinnerDoesNotBlock: once the sender had settled on a connection,
+// it used to ignore all others, even if that one broke before the peer heard.
+func TestFailedWinnerDoesNotBlock(t *testing.T) {
+	s, _ := newPair(t, Options{Relay: deadRelay, Listen: loopback}, Options{Relay: deadRelay, Listen: loopback})
+	broken, other := net.Pipe()
+	other.Close()
+	if err := s.choose(broken); err == nil {
+		t.Fatal("chose a broken connection")
 	}
-	if !bytes.Equal(rec, testMsg) {
-		t.Fatalf("received message mismatch: %s != %s", rec, testMsg)
+	a, b := net.Pipe()
+	go s.choose(a)
+	if err := expect(b, "go\n"); err != nil {
+		t.Fatal(err)
+	}
+	c, d := net.Pipe()
+	go s.choose(c)
+	if err := expect(d, "nevermind\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConnectHonoursCancel(t *testing.T) {
+	s, _ := newPair(t, Options{Relay: deadRelay, Listen: loopback}, Options{Relay: deadRelay, Listen: loopback})
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	if _, err := s.Connect(ctx); err != context.Canceled {
+		t.Fatalf("Connect = %v", err)
+	}
+}
+
+func TestHintsWeDontUnderstand(t *testing.T) {
+	var h Hints
+	if err := json.Unmarshal([]byte(`{"abilities-v1":[{"type":"new"}],"hints-v1":[
+		{"type":"new","port":"a string"}, 5, null,
+		{"type":"direct-tcp-v1","hostname":"","port":1},
+		{"type":"direct-tcp-v1","hostname":"h","port":70000},
+		{"type":"direct-tcp-v1","hostname":"good","port":1,"priority":1.5},
+		{"type":"relay-v1","hints":[{"type":"direct-tcp-v1","hostname":"relay","port":2},{"type":"tor","hostname":"x","port":3}]}
+	]}`), &h); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := newPair(t, Options{Relay: "tcp:own:9", Listen: loopback}, Options{Listen: loopback})
+	s.AddPeerHints(h)
+	direct, relays := s.routes()
+	if strings.Join(direct, " ") != "good:1" || strings.Join(relays, " ") != "own:9 relay:2" {
+		t.Fatalf("routes = %v, %v", direct, relays)
+	}
+}
+
+func TestParseRelay(t *testing.T) {
+	for in, want := range map[string]string{
+		"tcp:example.com:4001": "example.com:4001",
+		"example.com:4001":     "example.com:4001",
+		"tcp:[::1]:4001":       "[::1]:4001",
+		"example.com":          "",
+		"tcp::4001":            "",
+		"tcp:h:0":              "",
+		"tcp:h:99999":          "",
+		"tcp:h:-1":             "",
+	} {
+		h, err := parseRelay(in)
+		if (err == nil) != (want != "") || (err == nil && h.addr() != want) {
+			t.Errorf("parseRelay(%q) = %v, %v", in, h, err)
+		}
+	}
+}
+
+func TestKeysDependOnRoleAndPurpose(t *testing.T) {
+	s, r := newPair(t, Options{Listen: loopback}, Options{Listen: loopback})
+	if !bytes.Equal(s.derive("transit_sender"), r.derive("transit_sender")) {
+		t.Fatal("the sides disagree")
+	}
+	if bytes.Equal(s.derive("transit_record_sender_key"), s.derive("transit_record_receiver_key")) {
+		t.Fatal("both directions use the same key")
 	}
 }

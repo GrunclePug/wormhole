@@ -1,41 +1,44 @@
+// Package spake2 implements the symmetric SPAKE2 exchange and the key
+// derivation that Magic Wormhole clients use, bit-compatible with
+// python-spake2 (https://github.com/warner/python-spake2).
 package spake2
 
 import (
 	"bytes"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"math/big"
 
 	"filippo.io/edwards25519"
-	"golang.org/x/crypto/hkdf"
 )
 
-// Subgroup order L for Ed25519: 2^252 + 27742317777372353535851937790883648493
+// orderL is the order of the Ed25519 prime-order subgroup:
+// 2^252 + 27742317777372353535851937790883648493.
 var orderL, _ = new(big.Int).SetString("7237005577332262213973186563042994240857116359379907606001950938285454250989", 10)
 
-// Standard generator points used in python-spake2 Ed25519Group
+// pointSHex is the "S" blinding point of python-spake2's Ed25519 parameter set.
+const pointSHex = "6f00dae87c1be1a73b5922ef431cd8f57879569c222d22b1cd71e8546ab8e6f1"
+
 const (
-	SHex = "6f00dae87c1be1a73b5922ef431cd8f57879569c222d22b1cd71e8546ab8e6f1"
-	MHex = "15cfd18e385952982b6a8f8c7854963b58e34388c8e6dae891db756481a02312"
-	NHex = "f04f2e7eb734b2a8f8b472eaf9c3c632576ac64aea650b496a8a20ff00e583c3"
+	elementSize = 32
+	sideByte    = 'S' // marks a message of the symmetric variant
 )
 
 var (
-	ErrReflectionThwarted = errors.New("spake2: reflection attack detected (received own message)")
-	ErrBadMessageFormat   = errors.New("spake2: invalid message format or side prefix")
-	ErrInvalidPoint       = errors.New("spake2: point is not on curve or in prime-order subgroup")
-	ErrAlreadyStarted     = errors.New("spake2: start() already called")
-	ErrNotStarted         = errors.New("spake2: start() not called yet")
-	ErrAlreadyFinished    = errors.New("spake2: finish() already called")
+	ErrReflectionThwarted = errors.New("spake2: received our own message back")
+	ErrBadMessageFormat   = errors.New("spake2: malformed message")
+	ErrInvalidPoint       = errors.New("spake2: not a valid group element")
+	ErrAlreadyStarted     = errors.New("spake2: exchange already started")
+	ErrNotStarted         = errors.New("spake2: exchange not started")
+	ErrAlreadyFinished    = errors.New("spake2: exchange already finished")
 )
 
-// PointS returns the fixed arbitrary generator point S for symmetric SPAKE2.
-func PointS() *edwards25519.Point {
-	b, err := hex.DecodeString(SHex)
+func pointS() *edwards25519.Point {
+	b, err := hex.DecodeString(pointSHex)
 	if err != nil {
 		panic(err)
 	}
@@ -46,48 +49,67 @@ func PointS() *edwards25519.Point {
 	return p
 }
 
-// PasswordToScalar derives a scalar in [0, L) from a password byte slice
-// using the oversized HKDF derivation matching python-spake2.
-func PasswordToScalar(password []byte) (*edwards25519.Scalar, error) {
-	// oversized = hkdf_sha256(pw, 32+16, salt="", info="SPAKE2 pw")
-	h := hkdf.New(sha256.New, password, nil, []byte("SPAKE2 pw"))
-	buf := make([]byte, 48)
-	if _, err := io.ReadFull(h, buf); err != nil {
-		return nil, fmt.Errorf("hkdf failed: %w", err)
+// passwordToScalar maps a password to a scalar the way python-spake2 does:
+// 48 bytes of HKDF-SHA256 output, read as a big-endian integer mod L.
+func passwordToScalar(password []byte) (*edwards25519.Scalar, error) {
+	buf, err := hkdf.Key(sha256.New, password, nil, "SPAKE2 pw", elementSize+16)
+	if err != nil {
+		return nil, fmt.Errorf("deriving password scalar: %w", err)
 	}
-
-	// Python: i = int(hexlify(buf), 16) % L (big-endian 48 bytes mod L)
 	i := new(big.Int).SetBytes(buf)
 	i.Mod(i, orderL)
 
-	// Convert big.Int to 32 bytes little-endian for edwards25519.Scalar
-	var leBytes [32]byte
-	b := i.Bytes()
-	for j := 0; j < len(b); j++ {
-		leBytes[j] = b[len(b)-1-j]
+	var le [elementSize]byte
+	i.FillBytes(le[:])
+	for a, b := 0, len(le)-1; a < b; a, b = a+1, b-1 {
+		le[a], le[b] = le[b], le[a]
 	}
-
-	scalar, err := new(edwards25519.Scalar).SetCanonicalBytes(leBytes[:])
-	if err != nil {
-		return nil, fmt.Errorf("setting canonical scalar: %w", err)
-	}
-	return scalar, nil
+	return new(edwards25519.Scalar).SetCanonicalBytes(le[:])
 }
 
-// SPAKE2 represents one side of a SPAKE2 symmetric key exchange.
+// decodeElement parses a peer's group element. It accepts only the canonical
+// encoding of a point in the prime-order subgroup other than the identity, as
+// python-spake2 does. SetBytes on its own also accepts small-order and
+// mixed-order points.
+func decodeElement(b []byte) (*edwards25519.Point, error) {
+	p, err := new(edwards25519.Point).SetBytes(b)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidPoint, err)
+	}
+	if !bytes.Equal(p.Bytes(), b) {
+		return nil, fmt.Errorf("%w: non-canonical encoding", ErrInvalidPoint)
+	}
+	identity := edwards25519.NewIdentityPoint()
+	if p.Equal(identity) == 1 {
+		return nil, fmt.Errorf("%w: identity", ErrInvalidPoint)
+	}
+
+	// L*p must be the identity. L itself reduces to zero as a scalar, so
+	// compute (L-1)*p + p instead.
+	one, err := new(edwards25519.Scalar).SetCanonicalBytes(append([]byte{1}, make([]byte, elementSize-1)...))
+	if err != nil {
+		return nil, err
+	}
+	lp := new(edwards25519.Point).ScalarMult(new(edwards25519.Scalar).Negate(one), p)
+	if lp.Add(lp, p).Equal(identity) != 1 {
+		return nil, fmt.Errorf("%w: not in the prime-order subgroup", ErrInvalidPoint)
+	}
+	return p, nil
+}
+
+// SPAKE2 is one side of a symmetric exchange. It is good for a single run.
 type SPAKE2 struct {
 	password    []byte
 	idSymmetric []byte
 	pwScalar    *edwards25519.Scalar
 	xyScalar    *edwards25519.Scalar
-	outboundMsg []byte // 32 bytes (without 'S' prefix)
-	started     bool
+	outboundMsg []byte // without the side byte
 	finished    bool
 }
 
-// NewSPAKE2Symmetric creates a new SPAKE2 instance for symmetric exchange.
+// NewSPAKE2Symmetric prepares an exchange over password, bound to idSymmetric.
 func NewSPAKE2Symmetric(password, idSymmetric []byte) (*SPAKE2, error) {
-	pwScalar, err := PasswordToScalar(password)
+	pwScalar, err := passwordToScalar(password)
 	if err != nil {
 		return nil, err
 	}
@@ -98,61 +120,37 @@ func NewSPAKE2Symmetric(password, idSymmetric []byte) (*SPAKE2, error) {
 	}, nil
 }
 
-// Start initiates the exchange, generating a random private scalar x and returning
-// the 33-byte outbound message ('S' + 32-byte point).
+// Start picks a random secret and returns the message to send to the peer.
 func (s *SPAKE2) Start() ([]byte, error) {
-	if s.started {
-		return nil, ErrAlreadyStarted
-	}
-	s.started = true
-
-	// Generate random uniform scalar x in [0, L)
-	var uniformBytes [64]byte
-	if _, err := io.ReadFull(rand.Reader, uniformBytes[:]); err != nil {
+	var uniform [64]byte
+	if _, err := rand.Read(uniform[:]); err != nil {
 		return nil, fmt.Errorf("generating random scalar: %w", err)
 	}
-	xyScalar, err := new(edwards25519.Scalar).SetUniformBytes(uniformBytes[:])
+	x, err := new(edwards25519.Scalar).SetUniformBytes(uniform[:])
 	if err != nil {
-		return nil, fmt.Errorf("scalar set uniform bytes: %w", err)
+		return nil, fmt.Errorf("generating random scalar: %w", err)
 	}
-	s.xyScalar = xyScalar
-
-	// Compute X* = x*Base + pwScalar*S
-	X := new(edwards25519.Point).ScalarBaseMult(s.xyScalar)
-	pwBlinding := new(edwards25519.Point).ScalarMult(s.pwScalar, PointS())
-	xStar := new(edwards25519.Point).Add(X, pwBlinding)
-
-	s.outboundMsg = xStar.Bytes()
-
-	msg := make([]byte, 1+len(s.outboundMsg))
-	msg[0] = 'S'
-	copy(msg[1:], s.outboundMsg)
-	return msg, nil
+	return s.start(x)
 }
 
-// StartWithScalar is a helper for deterministic testing with a specified scalar.
-func (s *SPAKE2) StartWithScalar(x *edwards25519.Scalar) ([]byte, error) {
-	if s.started {
+func (s *SPAKE2) start(x *edwards25519.Scalar) ([]byte, error) {
+	if s.xyScalar != nil {
 		return nil, ErrAlreadyStarted
 	}
-	s.started = true
 	s.xyScalar = x
 
-	X := new(edwards25519.Point).ScalarBaseMult(s.xyScalar)
-	pwBlinding := new(edwards25519.Point).ScalarMult(s.pwScalar, PointS())
-	xStar := new(edwards25519.Point).Add(X, pwBlinding)
-
-	s.outboundMsg = xStar.Bytes()
-
-	msg := make([]byte, 1+len(s.outboundMsg))
-	msg[0] = 'S'
-	copy(msg[1:], s.outboundMsg)
-	return msg, nil
+	// X* = x*B + pw*S
+	msg := new(edwards25519.Point).ScalarBaseMult(x)
+	msg.Add(msg, new(edwards25519.Point).ScalarMult(s.pwScalar, pointS()))
+	s.outboundMsg = msg.Bytes()
+	return append([]byte{sideByte}, s.outboundMsg...), nil
 }
 
-// Finish processes the peer's 33-byte message and computes the 32-byte shared key.
+// Finish processes the peer's message and returns the 32-byte shared key. The
+// key is only as good as the peer's knowledge of the password: callers must
+// confirm it before trusting it.
 func (s *SPAKE2) Finish(inbound []byte) ([]byte, error) {
-	if !s.started {
+	if s.xyScalar == nil {
 		return nil, ErrNotStarted
 	}
 	if s.finished {
@@ -160,47 +158,35 @@ func (s *SPAKE2) Finish(inbound []byte) ([]byte, error) {
 	}
 	s.finished = true
 
-	if len(inbound) != 33 || inbound[0] != 'S' {
+	if len(inbound) != 1+elementSize || inbound[0] != sideByte {
 		return nil, ErrBadMessageFormat
 	}
 	inboundMsg := inbound[1:]
-
 	if bytes.Equal(inboundMsg, s.outboundMsg) {
 		return nil, ErrReflectionThwarted
 	}
-
-	inboundPoint, err := new(edwards25519.Point).SetBytes(inboundMsg)
+	peer, err := decodeElement(inboundMsg)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidPoint, err)
+		return nil, err
 	}
 
-	// K = x * (inboundPoint - pwScalar*S)
-	negPwScalar := new(edwards25519.Scalar).Negate(s.pwScalar)
-	pwUnblinding := new(edwards25519.Point).ScalarMult(negPwScalar, PointS())
+	// K = x * (Y* - pw*S)
+	k := new(edwards25519.Point).ScalarMult(s.pwScalar, pointS())
+	k.Subtract(peer, k)
+	k.ScalarMult(s.xyScalar, k)
 
-	kElem := new(edwards25519.Point).Add(inboundPoint, pwUnblinding)
-	kElem.ScalarMult(s.xyScalar, kElem)
-	kBytes := kElem.Bytes()
-
-	// Finalize SPAKE2 Symmetric:
-	// msgs = sorted([msg1, msg2])
-	// transcript = sha256(pw) + sha256(idSymmetric) + first_msg + second_msg + K_bytes
-	// key = sha256(transcript)
-	msgs := [][]byte{s.outboundMsg, inboundMsg}
-	if bytes.Compare(msgs[0], msgs[1]) > 0 {
-		msgs[0], msgs[1] = msgs[1], msgs[0]
+	// key = H(H(pw) || H(id) || min(X*, Y*) || max(X*, Y*) || K)
+	first, second := s.outboundMsg, inboundMsg
+	if bytes.Compare(first, second) > 0 {
+		first, second = second, first
 	}
-
 	pwHash := sha256.Sum256(s.password)
 	idHash := sha256.Sum256(s.idSymmetric)
-
 	h := sha256.New()
 	h.Write(pwHash[:])
 	h.Write(idHash[:])
-	h.Write(msgs[0])
-	h.Write(msgs[1])
-	h.Write(kBytes)
-	key := h.Sum(nil)
-
-	return key, nil
+	h.Write(first)
+	h.Write(second)
+	h.Write(k.Bytes())
+	return h.Sum(nil), nil
 }

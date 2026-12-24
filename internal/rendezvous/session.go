@@ -6,350 +6,277 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 
 	"github.com/grunclepug/wormhole/internal/crypto/spake2"
 )
 
+// MaxMessage is the largest application message SendAppMessage accepts.
+// Anything bigger belongs in a transit connection.
+const MaxMessage = 4 << 20
+
 var (
-	ErrWrongPassword = errors.New("wormhole: bad password or key verification failed")
-	ErrNoKeyYet      = errors.New("wormhole: key has not been established yet")
+	ErrWrongCode = errors.New("the codes don't match: one side mistyped it, or someone else tried to guess it. Start again with a new code")
+	ErrNoKeyYet  = errors.New("the key has not been established yet")
+	ErrTooLarge  = fmt.Errorf("message is larger than %d MiB", MaxMessage>>20)
 )
 
-// Session represents an established or in-progress Wormhole session.
+// The moods a session can close with. They are for the server's statistics.
+const (
+	MoodHappy  = "happy"
+	MoodErrory = "errory"
+	MoodScary  = "scary"
+)
+
+// Session is one wormhole: a mailbox shared with a single peer, and, once
+// EstablishKey has succeeded, the key shared with them.
 type Session struct {
-	client    *Client
-	sp        *spake2.SPAKE2
-	mailbox   string
-	nameplate string
-	code      string
-	peerSide  string
+	client  *client
+	spake   *spake2.SPAKE2
+	mailbox string
 
-	key      []byte
-	verifier []byte
+	mu        sync.Mutex
+	nameplate string // empty once released
+	key       []byte
 
-	mu            sync.Mutex
-	outboundPhase int
-	inboundPhase  int
+	sendMu   sync.Mutex // keeps phases in order on the wire
+	outbound int
+	inbound  int
+
+	closeOnce sync.Once
 }
 
-// NewSenderSession initiates a Wormhole session for a sender, allocating a nameplate and code.
-func NewSenderSession(ctx context.Context, relayURL, appID string, numWords int) (*Session, string, error) {
-	if numWords <= 0 {
-		numWords = 2
-	}
-	client := NewClient(relayURL, appID, "")
-	if err := client.Connect(ctx); err != nil {
-		return nil, "", fmt.Errorf("connecting to relay: %w", err)
-	}
-
-	nameplate, err := client.Allocate(ctx)
-	if err != nil {
-		_ = client.Close(ctx, "", "errory")
-		return nil, "", fmt.Errorf("allocating nameplate: %w", err)
-	}
-
-	code, err := GenerateCode(nameplate, numWords)
-	if err != nil {
-		_ = client.Close(ctx, "", "errory")
-		return nil, "", fmt.Errorf("generating code: %w", err)
-	}
-
-	sp, err := spake2.NewSPAKE2Symmetric([]byte(code), []byte(client.AppID()))
-	if err != nil {
-		_ = client.Close(ctx, "", "errory")
-		return nil, "", fmt.Errorf("initializing spake2: %w", err)
-	}
-
-	mailbox, err := client.Claim(ctx, nameplate)
-	if err != nil {
-		_ = client.Close(ctx, "", "errory")
-		return nil, "", fmt.Errorf("claiming nameplate: %w", err)
-	}
-
-	if err := client.Open(ctx, mailbox); err != nil {
-		_ = client.Close(ctx, mailbox, "errory")
-		return nil, "", fmt.Errorf("opening mailbox: %w", err)
-	}
-
-	// Generate and send our PAKE message
-	pakeMsg, err := sp.Start()
-	if err != nil {
-		_ = client.Close(ctx, mailbox, "errory")
-		return nil, "", fmt.Errorf("spake2 start: %w", err)
-	}
-
-	pakePayload, err := json.Marshal(PakePayload{PakeV1: hex.EncodeToString(pakeMsg)})
-	if err != nil {
-		_ = client.Close(ctx, mailbox, "errory")
+// NewSession allocates a nameplate and starts a session with a new code of
+// numWords words.
+func NewSession(ctx context.Context, relayURL, appID string, numWords int) (*Session, string, error) {
+	c := newClient(relayURL, appID)
+	if err := c.connect(ctx); err != nil {
 		return nil, "", err
 	}
-
-	if err := client.Add(ctx, "pake", pakePayload); err != nil {
-		_ = client.Close(ctx, mailbox, "errory")
-		return nil, "", fmt.Errorf("sending pake: %w", err)
+	nameplate, err := c.allocate(ctx)
+	if err != nil {
+		c.abort()
+		return nil, "", fmt.Errorf("allocating a code: %w", err)
 	}
-
-	sess := &Session{
-		client:    client,
-		sp:        sp,
-		mailbox:   mailbox,
-		nameplate: nameplate,
-		code:      code,
+	code, err := GenerateCode(nameplate, numWords)
+	if err != nil {
+		c.close(ctx, nameplate, "", MoodErrory)
+		return nil, "", err
 	}
-
-	return sess, code, nil
+	s, err := start(ctx, c, nameplate, code)
+	if err != nil {
+		return nil, "", err
+	}
+	return s, code, nil
 }
 
-// NewSessionWithCode initiates a Wormhole session with a predetermined code (manual code or zero-mode).
+// NewSessionWithCode starts a session with a code both sides already know.
 func NewSessionWithCode(ctx context.Context, relayURL, appID, code string) (*Session, error) {
-	nameplate, password, err := ParseCode(code)
+	nameplate, err := ParseCode(code)
 	if err != nil {
-		return nil, fmt.Errorf("parsing code: %w", err)
+		return nil, err
 	}
-
-	client := NewClient(relayURL, appID, "")
-	if err := client.Connect(ctx); err != nil {
-		return nil, fmt.Errorf("connecting to relay: %w", err)
+	c := newClient(relayURL, appID)
+	if err := c.connect(ctx); err != nil {
+		return nil, err
 	}
+	return start(ctx, c, nameplate, code)
+}
 
-	sp, err := spake2.NewSPAKE2Symmetric([]byte(password), []byte(client.AppID()))
+// start claims the nameplate, opens its mailbox and sends our half of the key
+// exchange.
+func start(ctx context.Context, c *client, nameplate, code string) (_ *Session, err error) {
+	var mailbox string
+	defer func() {
+		if err != nil {
+			c.close(ctx, nameplate, mailbox, MoodErrory)
+		}
+	}()
+
+	// The whole code, nameplate included, is the password.
+	spake, err := spake2.NewSPAKE2Symmetric([]byte(code), []byte(c.appID))
 	if err != nil {
-		_ = client.Close(ctx, "", "errory")
-		return nil, fmt.Errorf("initializing spake2: %w", err)
+		return nil, err
 	}
-
-	mailbox, err := client.Claim(ctx, nameplate)
+	pake, err := spake.Start()
 	if err != nil {
-		_ = client.Close(ctx, "", "errory")
-		return nil, fmt.Errorf("claiming nameplate: %w", err)
+		return nil, err
 	}
-
-	if err := client.Open(ctx, mailbox); err != nil {
-		_ = client.Close(ctx, mailbox, "errory")
-		return nil, fmt.Errorf("opening mailbox: %w", err)
-	}
-
-	pakeMsg, err := sp.Start()
+	payload, err := json.Marshal(pakePayload{PakeV1: hex.EncodeToString(pake)})
 	if err != nil {
-		_ = client.Close(ctx, mailbox, "errory")
-		return nil, fmt.Errorf("spake2 start: %w", err)
-	}
-
-	pakePayload, err := json.Marshal(PakePayload{PakeV1: hex.EncodeToString(pakeMsg)})
-	if err != nil {
-		_ = client.Close(ctx, mailbox, "errory")
 		return nil, err
 	}
 
-	if err := client.Add(ctx, "pake", pakePayload); err != nil {
-		_ = client.Close(ctx, mailbox, "errory")
-		return nil, fmt.Errorf("sending pake: %w", err)
+	mailbox, err = c.claim(ctx, nameplate)
+	if err != nil {
+		return nil, fmt.Errorf("claiming the code: %w", err)
 	}
-
-	sess := &Session{
-		client:    client,
-		sp:        sp,
-		mailbox:   mailbox,
-		nameplate: nameplate,
-		code:      code,
+	if err := c.open(ctx, mailbox); err != nil {
+		return nil, fmt.Errorf("opening the mailbox: %w", err)
 	}
-
-	return sess, nil
+	if err := c.add(ctx, "pake", payload); err != nil {
+		return nil, fmt.Errorf("sending the key exchange: %w", err)
+	}
+	return &Session{client: c, spake: spake, mailbox: mailbox, nameplate: nameplate}, nil
 }
 
-// NewReceiverSession initiates a Wormhole session for a receiver using an existing code.
-func NewReceiverSession(ctx context.Context, relayURL, appID, code string) (*Session, error) {
-	return NewSessionWithCode(ctx, relayURL, appID, code)
-}
+// EstablishKey waits for the peer, completes the key exchange, and checks that
+// the peer derived the same key. It returns the verifier, which the two users
+// can compare to rule out an attacker who guessed the code. On failure it
+// closes the session.
+func (s *Session) EstablishKey(ctx context.Context) (verifier []byte, err error) {
+	mood := MoodErrory
+	defer func() {
+		if err != nil {
+			s.Close(ctx, mood)
+		}
+	}()
 
-// EstablishKey completes the SPAKE2 exchange and verifies the shared key via the "version" phase.
-// It returns (sharedKey, verifier, error).
-func (s *Session) EstablishKey(ctx context.Context) ([]byte, []byte, error) {
-	// Wait for peer's PAKE message
-	peerPakeMsg, err := s.client.WaitForPhase(ctx, "pake")
+	_, body, err := s.client.receive(ctx, "pake")
 	if err != nil {
-		_ = s.client.Close(ctx, s.mailbox, "errory")
-		return nil, nil, fmt.Errorf("waiting for peer pake: %w", err)
+		return nil, fmt.Errorf("waiting for the other side: %w", err)
 	}
 
-	// Peer has connected and claimed the mailbox; release nameplate for reuse.
-	s.releaseNameplate(ctx)
+	// Both sides hold the mailbox now, so the nameplate can be reused.
+	s.mu.Lock()
+	nameplate := s.nameplate
+	s.nameplate = ""
+	s.mu.Unlock()
+	if err := s.client.release(ctx, nameplate); err != nil {
+		return nil, fmt.Errorf("releasing the code: %w", err)
+	}
 
-	peerPakeBody, err := hex.DecodeString(peerPakeMsg.Body)
+	mood = MoodScary
+	var payload pakePayload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("parsing the key exchange: %w", err)
+	}
+	peerPake, err := hex.DecodeString(payload.PakeV1)
 	if err != nil {
-		_ = s.client.Close(ctx, s.mailbox, "scary")
-		return nil, nil, fmt.Errorf("decoding peer pake body: %w", err)
+		return nil, fmt.Errorf("parsing the key exchange: %w", err)
 	}
-
-	var payload PakePayload
-	if err := json.Unmarshal(peerPakeBody, &payload); err != nil {
-		_ = s.client.Close(ctx, s.mailbox, "scary")
-		return nil, nil, fmt.Errorf("parsing peer pake payload: %w", err)
-	}
-
-	peerPakeBytes, err := hex.DecodeString(payload.PakeV1)
+	key, err := s.spake.Finish(peerPake)
 	if err != nil {
-		_ = s.client.Close(ctx, s.mailbox, "scary")
-		return nil, nil, fmt.Errorf("decoding pake_v1 hex: %w", err)
+		return nil, err
 	}
 
-	key, err := s.sp.Finish(peerPakeBytes)
+	// Prove we know the key, and have the peer do the same. Nothing derived
+	// from the key is used before this.
+	version, err := json.Marshal(versionPayload{AppVersions: map[string]any{}})
 	if err != nil {
-		_ = s.client.Close(ctx, s.mailbox, "scary")
-		return nil, nil, fmt.Errorf("%w: %v", ErrWrongPassword, err)
+		return nil, err
 	}
+	if err := s.sendPhase(ctx, key, "version", version); err != nil {
+		return nil, fmt.Errorf("confirming the key: %w", err)
+	}
+	if _, err := s.receivePhase(ctx, key, "version"); err != nil {
+		if errors.Is(err, spake2.ErrDecryptionFailed) || errors.Is(err, spake2.ErrCiphertextTooShort) {
+			return nil, ErrWrongCode
+		}
+		mood = MoodErrory
+		return nil, fmt.Errorf("waiting for the other side to confirm the key: %w", err)
+	}
+
+	verifier, err = spake2.DeriveVerifier(key)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
 	s.key = key
-
-	verifier, err := spake2.DeriveVerifier(key)
-	if err != nil {
-		return nil, nil, err
-	}
-	s.verifier = verifier
-
-	// Send encrypted version message
-	ourVersionPhaseKey, err := spake2.DerivePhaseKey(key, s.client.Side(), "version")
-	if err != nil {
-		return nil, nil, err
-	}
-	versionPlaintext, _ := json.Marshal(VersionPayload{
-		AppVersions: map[string]any{},
-	})
-	encryptedVersion, err := spake2.EncryptPhase(ourVersionPhaseKey, versionPlaintext)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := s.client.Add(ctx, "version", encryptedVersion); err != nil {
-		return nil, nil, fmt.Errorf("sending version: %w", err)
-	}
-
-	// Wait for peer's version message to confirm shared key
-	peerVersionMsg, err := s.client.WaitForPhase(ctx, "version")
-	if err != nil {
-		_ = s.client.Close(ctx, s.mailbox, "errory")
-		return nil, nil, fmt.Errorf("waiting for peer version: %w", err)
-	}
-
-	s.peerSide = peerVersionMsg.Side
-	peerVersionPhaseKey, err := spake2.DerivePhaseKey(key, s.peerSide, "version")
-	if err != nil {
-		return nil, nil, err
-	}
-
-	peerVersionCiphertext, err := hex.DecodeString(peerVersionMsg.Body)
-	if err != nil {
-		_ = s.client.Close(ctx, s.mailbox, "scary")
-		return nil, nil, fmt.Errorf("decoding peer version: %w", err)
-	}
-
-	_, err = spake2.DecryptPhase(peerVersionPhaseKey, peerVersionCiphertext)
-	if err != nil {
-		_ = s.client.Close(ctx, s.mailbox, "scary")
-		return nil, nil, fmt.Errorf("%w (version decryption failed): %v", ErrWrongPassword, err)
-	}
-
-	return s.key, s.verifier, nil
+	s.mu.Unlock()
+	return verifier, nil
 }
 
-// DeriveKey derives a sub-key from the session key.
+func (s *Session) sendPhase(ctx context.Context, key []byte, phase string, plaintext []byte) error {
+	phaseKey, err := spake2.DerivePhaseKey(key, s.client.side, phase)
+	if err != nil {
+		return err
+	}
+	sealed, err := spake2.EncryptPhase(phaseKey, plaintext)
+	if err != nil {
+		return err
+	}
+	return s.client.add(ctx, phase, sealed)
+}
+
+func (s *Session) receivePhase(ctx context.Context, key []byte, phase string) ([]byte, error) {
+	// The side comes from the server, but it is part of the key derivation, so
+	// a message only opens under the side that sealed it. client.receive never
+	// returns our own side, which rules out reflected messages.
+	side, sealed, err := s.client.receive(ctx, phase)
+	if err != nil {
+		return nil, err
+	}
+	phaseKey, err := spake2.DerivePhaseKey(key, side, phase)
+	if err != nil {
+		return nil, err
+	}
+	return spake2.DecryptPhase(phaseKey, sealed)
+}
+
+// DeriveKey derives a sub-key of the session key for one purpose.
 func (s *Session) DeriveKey(purpose string, length int) ([]byte, error) {
+	key, err := s.sessionKey()
+	if err != nil {
+		return nil, err
+	}
+	return spake2.DeriveKey(key, purpose, length)
+}
+
+func (s *Session) sessionKey() ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.key == nil {
 		return nil, ErrNoKeyYet
 	}
-	return spake2.DeriveKey(s.key, []byte(purpose), length)
+	return s.key, nil
 }
 
-// Verifier returns the derived verifier bytes.
-func (s *Session) Verifier() []byte {
-	return s.verifier
-}
-
-// Side returns our side.
+// Side returns our random side identifier.
 func (s *Session) Side() string {
-	return s.client.Side()
+	return s.client.side
 }
 
-// PeerSide returns the peer's side once confirmed.
-func (s *Session) PeerSide() string {
-	return s.peerSide
-}
-
-// SendAppMessage sends an encrypted application message on the next numeric phase.
+// SendAppMessage encrypts and sends the next message to the peer.
 func (s *Session) SendAppMessage(ctx context.Context, plaintext []byte) error {
-	s.mu.Lock()
-	phase := fmt.Sprintf("%d", s.outboundPhase)
-	s.outboundPhase++
-	key := s.key
-	s.mu.Unlock()
-
-	if key == nil {
-		return ErrNoKeyYet
+	if len(plaintext) > MaxMessage {
+		return ErrTooLarge
 	}
-
-	phaseKey, err := spake2.DerivePhaseKey(key, s.client.Side(), phase)
+	key, err := s.sessionKey()
 	if err != nil {
 		return err
 	}
-
-	encrypted, err := spake2.EncryptPhase(phaseKey, plaintext)
-	if err != nil {
-		return err
-	}
-
-	return s.client.Add(ctx, phase, encrypted)
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	phase := strconv.Itoa(s.outbound)
+	s.outbound++
+	return s.sendPhase(ctx, key, phase, plaintext)
 }
 
-// ReceiveAppMessage receives and decrypts the next numeric application message in order.
+// ReceiveAppMessage returns the peer's next message, in the order they sent
+// them. It is not safe for concurrent use.
 func (s *Session) ReceiveAppMessage(ctx context.Context) ([]byte, error) {
-	s.mu.Lock()
-	phase := fmt.Sprintf("%d", s.inboundPhase)
-	s.inboundPhase++
-	key := s.key
-	peerSide := s.peerSide
-	s.mu.Unlock()
-
-	if key == nil {
-		return nil, ErrNoKeyYet
-	}
-
-	msg, err := s.client.WaitForPhase(ctx, phase)
+	key, err := s.sessionKey()
 	if err != nil {
 		return nil, err
 	}
-
-	bodyBytes, err := hex.DecodeString(msg.Body)
-	if err != nil {
-		return nil, fmt.Errorf("decoding app message body: %w", err)
-	}
-
-	phaseKey, err := spake2.DerivePhaseKey(key, peerSide, phase)
+	plaintext, err := s.receivePhase(ctx, key, strconv.Itoa(s.inbound))
 	if err != nil {
 		return nil, err
 	}
-
-	plaintext, err := spake2.DecryptPhase(phaseKey, bodyBytes)
-	if err != nil {
-		return nil, fmt.Errorf("decrypting app message (phase %s): %w", phase, err)
-	}
-
+	s.inbound++
 	return plaintext, nil
 }
 
-func (s *Session) releaseNameplate(ctx context.Context) {
-	s.mu.Lock()
-	np := s.nameplate
-	s.nameplate = ""
-	s.mu.Unlock()
-
-	if np != "" {
-		_ = s.client.Release(ctx, np)
-	}
-}
-
-// Close closes the session mailbox and underlying connection.
-func (s *Session) Close(ctx context.Context, mood string) error {
-	s.releaseNameplate(ctx)
-	return s.client.Close(ctx, s.mailbox, mood)
+// Close ends the session. It works after ctx is cancelled, returns within a
+// few seconds even if the server is gone, and does nothing the second time.
+func (s *Session) Close(ctx context.Context, mood string) {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		nameplate := s.nameplate
+		s.nameplate = ""
+		s.mu.Unlock()
+		s.client.close(ctx, nameplate, s.mailbox, mood)
+	})
 }

@@ -1,117 +1,149 @@
 package relay
 
 import (
-	"bufio"
 	"context"
-	"fmt"
+	"errors"
 	"io"
 	"net"
-	"strings"
+	"regexp"
+	"slices"
 	"sync"
 	"time"
+
+	"github.com/grunclepug/wormhole/internal/bridge"
 )
 
-type TransitServer struct {
+const (
+	handshakeTimeout = 30 * time.Second
+	partnerTimeout   = 5 * time.Minute
+	maxHandshake     = 256
+)
+
+// Clients open with this line. Two with the same token and different sides are
+// joined; a client that reconnects must not be joined to itself.
+var handshakeRE = regexp.MustCompile(`^please relay ([0-9a-fA-F]{64})(?: for side ([0-9a-fA-F]{16}))?$`)
+
+type transitServer struct {
 	mu      sync.Mutex
-	pending map[string]net.Conn
+	waiting map[string][]*waiter // by token
 }
 
-func NewTransitServer() *TransitServer {
-	return &TransitServer{
-		pending: make(map[string]net.Conn),
-	}
+// waiter is a connection whose partner has not arrived yet.
+type waiter struct {
+	conn    net.Conn
+	side    string
+	partner net.Conn // guarded by transitServer.mu
 }
 
-func (ts *TransitServer) ListenAndServe(ctx context.Context, addr string) error {
-	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "tcp", addr)
-	if err != nil {
-		return fmt.Errorf("transit listen on %s: %w", addr, err)
-	}
-	defer ln.Close()
+func newTransitServer() *transitServer {
+	return &transitServer{waiting: make(map[string][]*waiter)}
+}
 
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
-
+func (s *transitServer) serve(ctx context.Context, ln net.Listener) error {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return nil
-			default:
-				return err
 			}
+			return err
 		}
-
-		go ts.handleConn(ctx, conn)
+		go func() {
+			stop := context.AfterFunc(ctx, func() { conn.Close() })
+			defer stop()
+			s.handle(conn)
+		}()
 	}
 }
 
-func (ts *TransitServer) handleConn(ctx context.Context, conn net.Conn) {
-	_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
-	reader := bufio.NewReader(conn)
-	line, err := reader.ReadString('\n')
+func (s *transitServer) handle(conn net.Conn) {
+	conn.SetDeadline(time.Now().Add(handshakeTimeout))
+	line, err := readLine(conn)
 	if err != nil {
-		_ = conn.Close()
+		conn.Close()
+		return
+	}
+	m := handshakeRE.FindStringSubmatch(line)
+	if m == nil {
+		io.WriteString(conn, "bad handshake\n")
+		conn.Close()
+		return
+	}
+	token, side := m[1], m[2]
+
+	s.mu.Lock()
+	if i := slices.IndexFunc(s.waiting[token], func(w *waiter) bool {
+		return w.side == "" || side == "" || w.side != side
+	}); i >= 0 {
+		// Hand over to the goroutine of the one who waited, and wake it.
+		w := s.waiting[token][i]
+		w.partner = conn
+		s.remove(token, w)
+		w.conn.SetReadDeadline(time.Now())
+		s.mu.Unlock()
+		return
+	}
+	w := &waiter{conn: conn, side: side}
+	s.waiting[token] = append(s.waiting[token], w)
+	// Set this before anyone can find w, or it could undo their wake-up.
+	conn.SetDeadline(time.Now().Add(partnerTimeout))
+	s.mu.Unlock()
+
+	// A client must stay silent until it gets its "ok". So this read ends
+	// because the partner arrived, or because the client left or misbehaved.
+	n, _ := conn.Read(make([]byte, 1))
+
+	s.mu.Lock()
+	partner := w.partner
+	s.remove(token, w)
+	s.mu.Unlock()
+
+	if n > 0 {
+		io.WriteString(conn, "impatient\n")
+	}
+	if n > 0 || partner == nil {
+		conn.Close()
+		if partner != nil {
+			partner.Close()
+		}
 		return
 	}
 
-	line = strings.TrimSpace(line)
-	const prefix = "please refer to me as "
-	if !strings.HasPrefix(line, prefix) {
-		_ = conn.Close()
-		return
+	for _, c := range []net.Conn{conn, partner} {
+		c.SetDeadline(time.Now().Add(handshakeTimeout))
+		if _, err := io.WriteString(c, "ok\n"); err != nil {
+			conn.Close()
+			partner.Close()
+			return
+		}
+		c.SetDeadline(time.Time{})
 	}
-
-	token := strings.TrimPrefix(line, prefix)
-	if token == "" {
-		_ = conn.Close()
-		return
-	}
-
-	ts.mu.Lock()
-	partner, ok := ts.pending[token]
-	if !ok {
-		// First peer
-		ts.pending[token] = conn
-		ts.mu.Unlock()
-
-		// Acknowledge registration
-		_, _ = conn.Write([]byte("ok\n"))
-		return
-	}
-
-	// Second peer arrived! Remove pending
-	delete(ts.pending, token)
-	ts.mu.Unlock()
-
-	// Acknowledge second peer
-	_, _ = conn.Write([]byte("ok\n"))
-
-	// Reset deadlines for streaming
-	_ = conn.SetDeadline(time.Time{})
-	_ = partner.SetDeadline(time.Time{})
-
-	// Bridge connections bidirectionally
-	bridge(conn, partner)
+	bridge.Join(conn, partner)
 }
 
-func bridge(c1, c2 net.Conn) {
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	pipe := func(dst, src net.Conn) {
-		defer wg.Done()
-		defer dst.Close()
-		defer src.Close()
-		_, _ = io.Copy(dst, src)
+// remove forgets w. The caller holds s.mu.
+func (s *transitServer) remove(token string, w *waiter) {
+	left := slices.DeleteFunc(s.waiting[token], func(o *waiter) bool { return o == w })
+	if len(left) == 0 {
+		delete(s.waiting, token)
+		return
 	}
+	s.waiting[token] = left
+}
 
-	go pipe(c1, c2)
-	go pipe(c2, c1)
-
-	wg.Wait()
+// readLine reads up to a newline and not a byte further, because what follows
+// belongs to the peer.
+func readLine(r io.Reader) (string, error) {
+	var line []byte
+	b := make([]byte, 1)
+	for len(line) < maxHandshake {
+		if _, err := io.ReadFull(r, b); err != nil {
+			return "", err
+		}
+		if b[0] == '\n' {
+			return string(line), nil
+		}
+		line = append(line, b[0])
+	}
+	return "", errors.New("handshake line too long")
 }

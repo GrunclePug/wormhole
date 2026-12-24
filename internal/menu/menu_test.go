@@ -1,89 +1,172 @@
 package menu
 
 import (
+	"errors"
+	"io"
+	"regexp"
+	"slices"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
-func TestMenuNavigation(t *testing.T) {
-	subMenu := &Menu{
-		Title: "SubMenu",
-		Items: []*MenuItem{
-			{Title: "Sub Item 1"},
-			{Title: "Sub Item 2"},
+func testTree() *Item {
+	return &Item{Title: "Menu", Summary: "Top", Items: []*Item{
+		{Title: "Send", Summary: "Submenu", Help: "Help for sending", Items: []*Item{
+			{Title: "File", Summary: "A file with a summary that is much too long for a narrow terminal", Help: strings.Repeat("A long line of help that needs to be wrapped somewhere.\n  indented\n", 20),
+				Args: []string{"send"}, Fields: []Field{
+					{Label: "Path", Required: true, Path: true},
+					{Label: "Code", Hint: "optional", Flag: "--code"},
+					{Label: "QR", YesNo: true, Flag: "--qr"},
+				}},
+			{Title: "Nothing to ask", Args: []string{"plain"}},
+		}},
+		{Title: "Relay", Args: []string{"relay"}, Fields: []Field{{Label: "Host", Default: "127.0.0.1", Flag: "--host"}}},
+	}}
+}
+
+// session plays keys to the menu, one string per read, and records what it does.
+type session struct {
+	keys   []string
+	screen strings.Builder
+	raw    int
+	ran    [][]string
+	copied []string
+}
+
+func (s *session) Read(p []byte) (int, error) {
+	if len(s.keys) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, s.keys[0])
+	s.keys = s.keys[1:]
+	return n, nil
+}
+
+func play(t *testing.T, runErr error, keys ...string) *session {
+	t.Helper()
+	t.Setenv("HOME", "/home/someone")
+	s := &session{keys: keys}
+	err := Run(testTree(), Terminal{
+		In:   s,
+		Out:  &s.screen,
+		Size: func() (int, int) { return 80, 24 },
+		Raw:  func() (func(), error) { s.raw++; return func() { s.raw-- }, nil },
+	}, Actions{
+		Program: "wormhole",
+		Quote:   func(args []string) string { return strings.Join(args, "|") },
+		Run: func(args []string) error {
+			if s.raw != 0 {
+				t.Error("the command got a raw terminal")
+			}
+			s.ran = append(s.ran, args)
+			return runErr
 		},
+		Copy: func(text string) error { s.copied = append(s.copied, text); return nil },
+	})
+	if err != nil {
+		t.Errorf("Run = %v", err)
 	}
+	if s.raw != 0 {
+		t.Error("the terminal was left in raw mode")
+	}
+	return s
+}
 
-	rootMenu := &Menu{
-		Title: "Main Menu",
-		Items: []*MenuItem{
-			{Title: "Item 1"},
-			{Title: "Item 2", SubMenu: subMenu},
-			{Title: "Item 3"},
-		},
+func TestChoosing(t *testing.T) {
+	const down, enter = "\x1b[B", "\r"
+	tests := []struct {
+		name string
+		keys []string
+		want []string
+	}{
+		{"answers", []string{enter, enter, "~/my file\r", "7-a-b\r", "y\r", enter, " ", "q", "q"}, []string{"send", "--code", "7-a-b", "--qr", "/home/someone/my file"}},
+		{"defaults", []string{down, enter, enter, enter, " ", "q"}, []string{"relay", "--host", "127.0.0.1"}},
+		{"asks again", []string{enter, enter, "\r", "f\r", "\r", "what\r", "n\r", enter, " ", "q", "q"}, []string{"send", "f"}},
+		{"dashes", []string{enter, enter, "-f\r", "-x\r", "\r", enter, " ", "q", "q"}, []string{"send", "--code=-x", "--", "-f"}},
+		{"no questions", []string{"1", enter, "2", enter, enter, " ", "q", "q"}, []string{"plain"}},
+		{"typed ahead", []string{"\r2\r", "r", " ", "\x03"}, []string{"plain"}},
+		{"Ctrl+C in a question", []string{enter, enter, "f\r", "\x03", "q", "q"}, nil},
+		{"Ctrl+C in the menu", []string{"\x03", enter}, nil},
+		{"back out", []string{enter, down, enter, "q", "\x1b", "\x1b", enter}, nil},
 	}
-
-	m := NewMenuController(rootMenu)
-	if m.currentIndex() != 0 {
-		t.Fatalf("expected initial index 0, got %d", m.currentIndex())
-	}
-
-	// Move down
-	m.moveDown()
-	if m.currentIndex() != 1 {
-		t.Fatalf("expected index 1, got %d", m.currentIndex())
-	}
-
-	// Move down again
-	m.moveDown()
-	if m.currentIndex() != 2 {
-		t.Fatalf("expected index 2, got %d", m.currentIndex())
-	}
-
-	// Move down at boundary - should stay at 2
-	m.moveDown()
-	if m.currentIndex() != 2 {
-		t.Fatalf("expected index 2 at boundary, got %d", m.currentIndex())
-	}
-
-	// Move up
-	m.moveUp()
-	if m.currentIndex() != 1 {
-		t.Fatalf("expected index 1, got %d", m.currentIndex())
-	}
-
-	// Select Item 2 (opens subMenu)
-	if err := m.selectCurrent(); err != nil {
-		t.Fatalf("failed to select submenu: %v", err)
-	}
-
-	if len(m.stack) != 2 {
-		t.Fatalf("expected stack depth 2, got %d", len(m.stack))
-	}
-	if m.currentMenu().Title != "SubMenu" {
-		t.Fatalf("expected active menu 'SubMenu', got %s", m.currentMenu().Title)
-	}
-	if m.currentIndex() != 0 {
-		t.Fatalf("expected index 0 in submenu, got %d", m.currentIndex())
-	}
-
-	// Go back
-	if exited := m.goBack(); exited {
-		t.Fatal("expected goBack not to exit at depth 2")
-	}
-
-	if len(m.stack) != 1 {
-		t.Fatalf("expected stack depth 1 after goBack, got %d", len(m.stack))
-	}
-	if m.currentMenu().Title != "Main Menu" {
-		t.Fatalf("expected active menu 'Main Menu', got %s", m.currentMenu().Title)
-	}
-
-	// Go back at root
-	if exited := m.goBack(); !exited {
-		t.Fatal("expected goBack to exit at root menu")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := play(t, nil, tt.keys...)
+			var want [][]string
+			if tt.want != nil {
+				want = [][]string{tt.want}
+			}
+			if !slices.EqualFunc(s.ran, want, slices.Equal) {
+				t.Errorf("ran %q, want %q", s.ran, want)
+			}
+		})
 	}
 }
 
-func TestTextWrapping(t *testing.T) {
-	printWrapped("  ", "This is a simple test sentence that wraps nicely across lines.", 30)
+func TestCopyAndFailure(t *testing.T) {
+	s := play(t, errors.New("exit status 1"), "\r", "2", "\r", "c", "r", " ", "q", "q")
+	if len(s.copied) != 1 || s.copied[0] != "wormhole plain" {
+		t.Errorf("copied %q", s.copied)
+	}
+	if !strings.Contains(s.screen.String(), "exit status 1") {
+		t.Error("the failure isn't shown")
+	}
+}
+
+var escapes = regexp.MustCompile("\x1b\\[[0-9;?]*[a-zA-Z]")
+
+func TestViewFits(t *testing.T) {
+	for _, size := range [][2]int{{80, 24}, {50, 24}, {20, 8}, {1, 1}} {
+		m := &menu{path: []level{{item: testTree()}}}
+		m.path = append(m.path, level{item: m.path[0].item.Items[0]})
+		for _, help := range []bool{false, true} {
+			m.help = help
+			view := m.view(size[0], size[1])
+			if len(view) > size[1] {
+				t.Errorf("%v, help %v: %d lines", size, help, len(view))
+			}
+			for _, l := range view {
+				if w := utf8.RuneCountInString(escapes.ReplaceAllString(l, "")); w > size[0] && size[0] >= 10 {
+					t.Errorf("%v, help %v: %d columns: %q", size, help, w, l)
+				}
+			}
+		}
+	}
+	m := &menu{path: []level{{item: testTree()}}}
+	text := escapes.ReplaceAllString(strings.Join(m.view(80, 24), "\n"), "")
+	for _, want := range []string{"✦  WORMHOLE  ✦", "▸ [1] Send →", "[2] Relay", "Submenu"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("no %q in\n%s", want, text)
+		}
+	}
+}
+
+func TestHelpScrolls(t *testing.T) {
+	m := &menu{path: []level{{item: testTree().Items[0]}}}
+	m.update(keyHelp)
+	first := strings.Join(m.view(50, 12), "\n")
+	for range 1000 {
+		m.update(keyDown)
+		m.view(50, 12)
+	}
+	last := m.view(50, 12)
+	if strings.Join(last, "\n") == first || len(last) > 12 {
+		t.Errorf("last page:\n%s", strings.Join(last, "\n"))
+	}
+	m.update(keyUp)
+	if m.scroll == 0 || strings.Join(m.view(50, 12), "\n") == strings.Join(last, "\n") {
+		t.Error("can't scroll back")
+	}
+	if m.update(keyBack); m.help {
+		t.Error("help is still open")
+	}
+}
+
+func TestWrap(t *testing.T) {
+	got := wrap("short\n  an indented line that is long\n\nunbreakable-text", 14)
+	want := []string{"short", "  an indented", "  line that is", "  long", "", "unbreakable-te", "xt"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %q", got)
+	}
 }

@@ -1,103 +1,79 @@
 package transit
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"strconv"
 	"strings"
 )
 
-// DefaultTransitRelay is the standard magic-wormhole public transit relay.
-const DefaultTransitRelay = "tcp:transit.magic-wormhole.io:4001"
+// DefaultRelay is the public transit relay the reference client uses.
+const DefaultRelay = "tcp:transit.magic-wormhole.io:4001"
 
-// Ability represents a supported transit connection mode.
-type Ability struct {
+const (
+	typeDirect = "direct-tcp-v1"
+	typeRelay  = "relay-v1"
+
+	// maxHints bounds how many of the peer's hints we act on.
+	maxHints = 64
+)
+
+type ability struct {
 	Type string `json:"type"`
 }
 
-// DirectTCPHint represents an endpoint for direct TCP connections.
-type DirectTCPHint struct {
+// hint says where a client can be reached: either a direct TCP address, or a
+// relay, which has addresses of its own in Hints.
+type hint struct {
 	Type     string  `json:"type"`
-	Hostname string  `json:"hostname"`
-	Port     int     `json:"port"`
+	Hostname string  `json:"hostname,omitempty"`
+	Port     int     `json:"port,omitempty"`
 	Priority float64 `json:"priority,omitempty"`
+	Hints    []hint  `json:"hints,omitempty"`
 }
 
-// RelayV1Hint represents connection hints for a transit relay.
-type RelayV1Hint struct {
-	Type  string          `json:"type"`
-	Hints []DirectTCPHint `json:"hints"`
+func (h hint) addr() string {
+	return net.JoinHostPort(h.Hostname, strconv.Itoa(h.Port))
 }
 
-// TransitMsg is exchanged over the Wormhole channel to negotiate transit.
-type TransitMsg struct {
-	Abilities []Ability `json:"abilities-v1"`
-	Hints     []any     `json:"hints-v1"`
+func (h hint) usable() bool {
+	return h.Type == typeDirect && h.Hostname != "" && h.Port > 0 && h.Port < 1<<16
 }
 
-// StandardAbilities returns standard transit capabilities.
-func StandardAbilities() []Ability {
-	return []Ability{
-		{Type: "direct-tcp-v1"},
-		{Type: "relay-v1"},
-	}
+// Hints is the message in which each side tells the other how to reach it.
+// Clients may list kinds of hints we don't know, so they are parsed one by one.
+type Hints struct {
+	Abilities []ability         `json:"abilities-v1"`
+	Hints     []json.RawMessage `json:"hints-v1"`
 }
 
-// ParseTransitRelay parses relay strings like "tcp:host:port" or "host:port".
-func ParseTransitRelay(relay string) (string, int, error) {
-	s := strings.TrimPrefix(relay, "tcp:")
-	host, portStr, err := net.SplitHostPort(s)
+// parseRelay parses a relay address such as "tcp:host:port" or "host:port".
+func parseRelay(relay string) (hint, error) {
+	host, portStr, err := net.SplitHostPort(strings.TrimPrefix(relay, "tcp:"))
 	if err != nil {
-		return "", 0, fmt.Errorf("parsing transit relay %q: %w", relay, err)
+		return hint{}, fmt.Errorf("transit relay %q: %w", relay, err)
 	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil {
-		return "", 0, fmt.Errorf("invalid port %q: %w", portStr, err)
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 || host == "" {
+		return hint{}, fmt.Errorf("transit relay %q: want tcp:<host>:<port>", relay)
 	}
-	return host, port, nil
+	return hint{Type: typeDirect, Hostname: host, Port: int(port)}, nil
 }
 
-// GetLocalAddresses finds all local non-loopback IPv4/IPv6 addresses,
-// falling back to 127.0.0.1 if none are found.
-func GetLocalAddresses() []string {
+// localAddresses returns this machine's IPv4 addresses. Loopback only counts
+// when there is nothing else.
+func localAddresses() []string {
 	var addrs []string
-	ifaces, err := net.Interfaces()
+	ifaceAddrs, err := net.InterfaceAddrs()
 	if err == nil {
-		for _, iface := range ifaces {
-			if iface.Flags&net.FlagUp == 0 {
-				continue
-			}
-			ias, err := iface.Addrs()
-			if err != nil {
-				continue
-			}
-			for _, ia := range ias {
-				var ip net.IP
-				switch v := ia.(type) {
-				case *net.IPNet:
-					ip = v.IP
-				case *net.IPAddr:
-					ip = v.IP
-				}
-				if ip == nil || ip.IsLoopback() {
-					continue
-				}
-				// Prefer IPv4
-				if ip.To4() != nil {
-					addrs = append(addrs, ip.String())
-				}
+		for _, a := range ifaceAddrs {
+			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLoopback() {
+				addrs = append(addrs, n.IP.String())
 			}
 		}
 	}
-
-	hasLoopback := false
-	for _, a := range addrs {
-		if a == "127.0.0.1" {
-			hasLoopback = true
-			break
-		}
-	}
-	if !hasLoopback {
+	if len(addrs) == 0 {
 		addrs = append(addrs, "127.0.0.1")
 	}
 	return addrs
