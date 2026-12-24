@@ -71,3 +71,33 @@ func TestPingDuringLargeMessage(t *testing.T) {
 		t.Fatal(msg)
 	}
 }
+
+// TestSilentServer: only the welcome used to have a time limit.
+func TestSilentServer(t *testing.T) {
+	defer func(d time.Duration) { serverTimeout = d }(serverTimeout)
+	serverTimeout = 200 * time.Millisecond
+	for _, says := range []string{"", `{"type":"welcome","welcome":{}}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			if says != "" {
+				c.Write(r.Context(), websocket.MessageText, []byte(says))
+			}
+			for err == nil {
+				_, _, err = c.Read(r.Context())
+			}
+		}))
+		defer srv.Close()
+		url := "ws" + strings.TrimPrefix(srv.URL, "http")
+		_, _, err := NewSession(t.Context(), url, "", 2)
+		_, err2 := NewSessionWithCode(t.Context(), url, "", "7-a")
+		for _, err := range []error{err, err2} {
+			if err == nil || !strings.Contains(err.Error(), "does not answer") {
+				t.Errorf("after %q: %v", says, err)
+			}
+		}
+	}
+}

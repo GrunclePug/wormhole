@@ -119,6 +119,7 @@ func TestUnpackHostileArchives(t *testing.T) {
 		"device":              {{"d", "", fs.ModeDevice | 0o666}},
 		"same name twice":     {{"f", "one", 0o644}, {"f", "two", 0o644}},
 		"file as directory":   {{"f", "one", 0o644}, {"f/g", "two", 0o644}},
+		"directory as file":   {{"f", "one", 0o600}, {"f/", "", fs.ModeDir | 0o755}},
 		"bomb":                {{"big", strings.Repeat("0", 1<<20), 0o644}},
 		"bomb in pieces":      {{"a", strings.Repeat("0", 60), 0o644}, {"b", strings.Repeat("0", 60), 0o644}},
 		"good, then bad":      {{"ok", "fine", 0o644}, {"../evil", "x", 0o644}},
@@ -141,6 +142,38 @@ func TestUnpackHostileArchives(t *testing.T) {
 	}
 	if _, err := os.Lstat("/tmp/evil-wormhole-test"); err == nil {
 		t.Error("wrote outside of the destination")
+	}
+}
+
+// TestPathThroughALink: link/.. is the directory above the link's target.
+func TestPathThroughALink(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "src/wrong"), "")
+	write(t, filepath.Join(dir, "a/src/right"), "")
+	write(t, filepath.Join(dir, "a/b/x"), "")
+	if err := os.Symlink("a/b", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{"/link/../src": "src: right", "/link/..": "a: b/x src/right", "/link": "link: x", "/link/": "link: x"} {
+		src, err := OpenPath(t.Context(), dir+path)
+		if err != nil {
+			t.Error(err)
+			continue
+		}
+		zr, err := zip.NewReader(src.file, src.size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := src.offer.Directory.Dirname + ":"
+		for _, f := range zr.File {
+			if !strings.HasSuffix(f.Name, "/") {
+				got += " " + f.Name
+			}
+		}
+		if got != want {
+			t.Errorf("%s: %q, want %q", path, got, want)
+		}
+		src.Close()
 	}
 }
 

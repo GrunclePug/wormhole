@@ -27,8 +27,13 @@ type stream struct {
 	readErr error
 	buf     []byte
 
-	finished  atomic.Bool // we have sent our end
-	abandoned func()      // called if the peer closes the stream before that
+	finished  atomic.Bool   // we have sent our end
+	abandoned func()        // called if the peer closes the stream before that
+	closed    chan struct{} // closed once the peer has closed the stream after its end
+}
+
+func newStream(s *yamux.Stream, abandoned func()) *stream {
+	return &stream{Stream: s, abandoned: abandoned, closed: make(chan struct{})}
 }
 
 // Read returns io.EOF after the end, and errBrokeOff if there is none.
@@ -61,13 +66,15 @@ func (s *stream) nextChunk() error {
 	go func() {
 		_, _ = s.Stream.Read(header[:1])
 		_ = s.SetWriteDeadline(time.Unix(1, 0))
-		if s.abandoned != nil && !s.finished.Load() {
+		if !s.finished.Load() {
 			s.abandoned()
 		}
+		close(s.closed)
 	}()
 	return io.EOF
 }
 
+// Write returns errBrokeOff if the peer has closed the stream.
 func (s *stream) Write(p []byte) (int, error) {
 	written := 0
 	for len(p) > 0 {
@@ -75,7 +82,7 @@ func (s *stream) Write(p []byte) (int, error) {
 		s.buf = binary.BigEndian.AppendUint16(s.buf[:0], uint16(n))
 		s.buf = append(s.buf, p[:n]...)
 		if _, err := s.Stream.Write(s.buf); err != nil {
-			return written, err
+			return written, errBrokeOff
 		}
 		written += n
 		p = p[n:]
@@ -86,6 +93,8 @@ func (s *stream) Write(p []byte) (int, error) {
 // CloseWrite marks the end of what we send.
 func (s *stream) CloseWrite() error {
 	s.finished.Store(true)
-	_, err := s.Stream.Write([]byte{0, 0})
-	return err
+	if _, err := s.Stream.Write([]byte{0, 0}); err != nil {
+		return errBrokeOff
+	}
+	return nil
 }

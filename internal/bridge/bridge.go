@@ -41,7 +41,7 @@ func oneWay(dst, src Conn) {
 
 // Abort closes c in a way that tells the other side that something broke.
 func Abort(c Conn) {
-	if tcp, ok := c.(*net.TCPConn); ok {
+	if tcp, ok := c.(interface{ SetLinger(sec int) error }); ok {
 		_ = tcp.SetLinger(0) // makes Close send a reset
 	}
 	// Closing a yamux stream doesn't interrupt a Read on it. A deadline does.

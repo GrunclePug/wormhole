@@ -17,7 +17,7 @@ If it breaks off, send it again and continue where it stopped:
 wormhole receive --resume 4-purple-sausages
 ```
 
-`receive` finds what is left of the last attempt in `photo.png.wormhole-part`. The sender first checks that this is the start of the same file, and otherwise sends all of it.
+`receive` finds what is left of the last attempt in `photo.png.wormhole-part`. The two sides first check that this is the start of the same file, and otherwise start over.
 
 ## Text messages
 
@@ -50,7 +50,7 @@ wormhole receive - 4-purple-sausages | pg_restore -d mydb_copy
 
 # logs
 journalctl -u my-service -n 1000 | wormhole send -
-wormhole receive - 4-purple-sausages | less
+wormhole receive -y - 4-purple-sausages | less    # less needs the terminal, so no question
 ```
 
 With several lines to type or paste, run `wormhole send -` and finish with Ctrl+D.

@@ -25,10 +25,13 @@ type sessionOptions struct {
 
 	// allowZero is set for commands that work with the public code.
 	allowZero bool
+	// usualAppID is what the command uses unless the user says otherwise.
+	usualAppID string
 }
 
 // register declares the options that every command has.
 func (o *sessionOptions) register(f *flags, appID string) {
+	o.usualAppID = appID
 	f.string(&o.code, "", "code", "use this code, such as 4-purple-sausages", "c", "code")
 	f.string(&o.relayURL, rendezvous.DefaultRelayURL, "url", "mailbox server, the same on both sides", "relay-url")
 	f.string(&o.appID, appID, "id", "application ID, the same on both sides", "appid")
@@ -150,11 +153,29 @@ func (o *sessionOptions) host(ctx context.Context, a *app, onOtherSide func(code
 	}
 	switch {
 	case !o.silent:
-		fmt.Fprintf(a.err, "Wormhole code is: %s\nOn the other computer, please run:\n\n    %s\n\n", o.code, onOtherSide(shellQuote(o.code)))
+		fmt.Fprintf(a.err, "Wormhole code is: %s\nOn the other computer, please run:\n\n    %s%s\n\n", o.code, onOtherSide(shellQuote(o.code)), o.forOtherSide())
 	case generated:
 		fmt.Fprintln(a.err, o.code)
 	}
 	return sess, nil
+}
+
+// forOtherSide returns those of our options that the other side needs as well.
+func (o *sessionOptions) forOtherSide() string {
+	var args []string
+	if o.relayURL != rendezvous.DefaultRelayURL {
+		args = append(args, "--relay-url", o.relayURL)
+	}
+	if o.appID != o.usualAppID {
+		args = append(args, "--appid", o.appID)
+	}
+	if o.verify {
+		args = append(args, "--verify")
+	}
+	if args == nil {
+		return ""
+	}
+	return " " + shellJoin(args)
 }
 
 func (o *sessionOptions) warnZero(a *app) {

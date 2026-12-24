@@ -31,9 +31,9 @@ type transitServer struct {
 
 // waiter is a connection whose partner has not arrived yet.
 type waiter struct {
-	conn    *net.TCPConn
+	conn    bridge.Conn
 	side    string
-	partner *net.TCPConn // guarded by transitServer.mu
+	partner bridge.Conn // guarded by transitServer.mu
 }
 
 func newTransitServer() *transitServer {
@@ -61,12 +61,12 @@ func (s *transitServer) serve(ctx context.Context, ln net.Listener) error {
 		go func() {
 			stop := context.AfterFunc(ctx, func() { conn.Close() })
 			defer stop()
-			s.handle(conn.(*net.TCPConn))
+			s.handle(conn.(bridge.Conn))
 		}()
 	}
 }
 
-func (s *transitServer) handle(conn *net.TCPConn) {
+func (s *transitServer) handle(conn bridge.Conn) {
 	conn.SetDeadline(time.Now().Add(handshakeTimeout))
 	line, err := readLine(conn)
 	if err != nil {
@@ -119,7 +119,7 @@ func (s *transitServer) handle(conn *net.TCPConn) {
 		return
 	}
 
-	for _, c := range []*net.TCPConn{conn, partner} {
+	for _, c := range []bridge.Conn{conn, partner} {
 		c.SetDeadline(time.Now().Add(handshakeTimeout))
 		if _, err := io.WriteString(c, "ok\n"); err != nil {
 			conn.Close()

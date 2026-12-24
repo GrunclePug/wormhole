@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -22,12 +24,19 @@ const (
 	partialSuffix = ".wormhole-part"
 
 	maxName = 255 // bytes in a file name
+
+	// privateMode is for a file on its way to replacing one that others may not
+	// be allowed to read.
+	privateMode = 0o600
 )
 
 // partialPath returns where a transfer to dest keeps what has arrived.
 func partialPath(dest string) string {
 	dir, base := filepath.Split(dest)
 	n := min(len(base), maxName-len(partialSuffix))
+	if base[:n]+partialSuffix == base {
+		n-- // or it would be dest itself
+	}
 	for n < len(base) && !utf8.RuneStart(base[n]) {
 		n--
 	}
@@ -56,7 +65,7 @@ func createPart(dest destination) (*partFile, error) {
 	const flags = os.O_RDWR | os.O_CREATE | os.O_EXCL
 	mode := os.FileMode(0o666)
 	if dest.replace {
-		mode = 0o600 // the file it replaces may be private
+		mode = privateMode
 	}
 	path := partialPath(dest.path)
 	f, err := os.OpenFile(path, flags, mode)
@@ -72,25 +81,32 @@ func createPart(dest destination) (*partFile, error) {
 	return &partFile{f: f, path: path, hasher: sha256.New()}, nil
 }
 
-// lockPartial opens the partial file at path, unless it is in use.
+// lockPartial opens the partial file at path, unless it is in use or someone
+// else could have made it.
 func lockPartial(path string) (*os.File, os.FileInfo, error) {
 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, err
 	}
-	st, err := f.Stat()
-	switch {
-	case err != nil:
-	case !st.Mode().IsRegular():
-		err = fmt.Errorf("%q is not a regular file", path)
-	case st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()):
-		err = fmt.Errorf("%q belongs to another user, who could still change it", path)
-	case errors.Is(syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB), syscall.EWOULDBLOCK):
+	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
 		err = fmt.Errorf("%q is in use by another transfer", path)
-	default:
-		// The other transfer may have finished with it just before we got it.
-		var now os.FileInfo
-		if now, err = os.Lstat(path); err == nil && !os.SameFile(st, now) {
+	}
+	var st os.FileInfo
+	if err == nil {
+		st, err = f.Stat()
+	}
+	if err == nil {
+		sys := st.Sys().(*syscall.Stat_t)
+		switch {
+		case !st.Mode().IsRegular():
+			err = fmt.Errorf("%q is not a regular file", path)
+		case sys.Uid != uint32(os.Geteuid()):
+			err = fmt.Errorf("%q belongs to another user, who could still change it", path)
+		case sys.Nlink > 1:
+			err = fmt.Errorf("%q is also there under another name", path)
+		case !isAt(f, path):
+			// The other transfer finished with it just before we got it.
 			err = fs.ErrNotExist
 		}
 	}
@@ -101,22 +117,29 @@ func lockPartial(path string) (*os.File, os.FileInfo, error) {
 	return f, st, nil
 }
 
+// isAt tells whether f is the file that path names.
+func isAt(f *os.File, path string) bool {
+	st, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	now, err := os.Lstat(path)
+	return err == nil && os.SameFile(st, now)
+}
+
 // resumePart opens what an earlier transfer to dest left, if it could be the
 // start of a file of the given size.
-func resumePart(ctx context.Context, dest destination, size int64) (*partFile, error) {
-	path := partialPath(dest.path)
+func resumePart(ctx context.Context, dest string, size int64) (*partFile, error) {
+	path := partialPath(dest)
 	f, st, err := lockPartial(path)
 	if err != nil {
 		return nil, err
 	}
-	p := &partFile{f: f, path: path, size: st.Size(), hasher: sha256.New()}
-	if p.size == 0 || p.size > size {
+	p := &partFile{f: f, path: path, hasher: sha256.New()}
+	if st.Size() == 0 || st.Size() > size {
 		err = fmt.Errorf("%q doesn't fit the offered file", path)
 	} else {
-		_, err = io.Copy(p.hasher, ctxReader{ctx, f})
-	}
-	if dest.replace {
-		_ = f.Chmod(0o600) // as in createPart
+		p.size, err = io.Copy(p.hasher, ctxReader{ctx, f})
 	}
 	if err != nil {
 		f.Close()
@@ -140,6 +163,9 @@ func (p *partFile) store(dest destination) error {
 	if err := p.f.Sync(); err != nil {
 		return err
 	}
+	if !isAt(p.f, p.path) {
+		return fmt.Errorf("another program has moved or replaced %q", p.path)
+	}
 	move := moveNew
 	if dest.replace {
 		move = os.Rename
@@ -161,18 +187,28 @@ func (p *partFile) store(dest destination) error {
 // keeps what arrived and returns where that is.
 func (p *partFile) close(resumable bool) (kept string) {
 	defer p.f.Close()
+	if p.path == "" || !isAt(p.f, p.path) {
+		return ""
+	}
 	if resumable && p.size > 0 {
 		return p.path
 	}
-	if p.path != "" {
-		_ = os.Remove(p.path)
-	}
+	_ = os.Remove(p.path)
 	return ""
 }
 
 // moveNew renames a file or directory, but doesn't replace anything.
 func moveNew(from, to string) error {
-	err := os.Link(from, to)
+	err := unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
+	if err == nil {
+		return nil
+	}
+	if err != unix.EINVAL && err != unix.ENOSYS {
+		return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
+	}
+	// Some network file systems can't do that. A link doesn't replace anything
+	// either.
+	err = os.Link(from, to)
 	if err == nil {
 		_ = os.Remove(from)
 		return nil
@@ -180,8 +216,8 @@ func moveNew(from, to string) error {
 	if errors.Is(err, fs.ErrExist) {
 		return err
 	}
-	// Directories and some file systems have no hard links. This leaves a gap,
-	// but only between two steps.
+	// Directories have no hard links. This leaves a gap, but only between two
+	// steps.
 	if exists(to) {
 		return fs.ErrExist
 	}

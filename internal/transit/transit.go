@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"slices"
 	"sync"
 	"time"
 )
@@ -32,6 +31,10 @@ const (
 	connectTimeout   = 60 * time.Second // to get any connection
 	handshakeTimeout = 15 * time.Second // on one direct connection
 	relayDelay       = 2 * time.Second  // head start for direct connections
+
+	// maxStrangers bounds the incoming connections that may be in the middle of
+	// the handshake. Anyone who can reach us can make them.
+	maxStrangers = 64
 )
 
 // Options says how to reach the peer. The zero value uses the public relay and
@@ -46,11 +49,11 @@ type Options struct {
 type Transit struct {
 	role  Role
 	side  string
-	relay hint
+	relay address
 	key   []byte
 
 	listener net.Listener
-	direct   []hint // where the peer can reach our listener
+	direct   []address // where the peer can reach our listener
 	peer     []hint
 
 	mu     sync.Mutex
@@ -84,7 +87,7 @@ func New(role Role, key []byte, opts Options) (*Transit, error) {
 	}
 	t := &Transit{role: role, side: newSide(), relay: relay, key: key, listener: ln}
 	for _, h := range hosts {
-		t.direct = append(t.direct, hint{Type: typeDirect, Hostname: h, Port: addr.Port})
+		t.direct = append(t.direct, address{Type: typeDirect, Hostname: h, Port: addr.Port})
 	}
 	return t, nil
 }
@@ -106,7 +109,12 @@ func (t *Transit) Close() {
 // Hints returns what the peer needs to reach us.
 func (t *Transit) Hints() Hints {
 	msg := Hints{Abilities: []ability{{typeDirect}, {typeRelay}}}
-	for _, h := range append(t.direct, hint{Type: typeRelay, Hints: []hint{t.relay}}) {
+	var hints []hint
+	for _, a := range t.direct {
+		hints = append(hints, hint{address: a})
+	}
+	hints = append(hints, hint{address: address{Type: typeRelay}, Hints: []address{t.relay}})
+	for _, h := range hints {
 		raw, err := json.Marshal(h)
 		if err != nil {
 			panic(err) // strings and finite numbers always encode
@@ -121,8 +129,7 @@ func (t *Transit) Hints() Hints {
 func (t *Transit) AddPeerHints(msg Hints) {
 	for _, raw := range msg.Hints {
 		var h hint
-		if json.Unmarshal(raw, &h) == nil && len(t.peer) < maxHints {
-			h.Hints = slices.Clone(h.Hints[:min(len(h.Hints), maxHints)])
+		if len(t.peer) < maxHints && len(raw) <= maxHint && json.Unmarshal(raw, &h) == nil {
 			t.peer = append(t.peer, h)
 		}
 	}
@@ -162,12 +169,17 @@ func (t *Transit) Connect(ctx context.Context) (*RecordPipe, error) {
 	}
 
 	go func() {
+		slots := make(chan struct{}, maxStrangers)
 		for {
+			slots <- struct{}{}
 			conn, err := t.listener.Accept()
 			if err != nil {
 				return
 			}
-			go try(conn, false)
+			go func() {
+				defer func() { <-slots }()
+				try(conn, false)
+			}()
 		}
 	}()
 

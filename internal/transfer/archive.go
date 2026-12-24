@@ -186,7 +186,11 @@ func (u *unpacker) mkdirAll(name string) error {
 		err := u.root.Mkdir(name[:i], 0o777)
 		switch {
 		case errors.Is(err, fs.ErrExist):
-			// If this is a file, whatever comes next will fail.
+			if st, err := u.root.Lstat(name[:i]); err != nil {
+				return err
+			} else if !st.IsDir() {
+				return errors.New("there is a file of that name already")
+			}
 		case err != nil:
 			return err
 		default:

@@ -78,7 +78,7 @@ func TestOnePartialFile(t *testing.T) {
 	}
 
 	first, second := start("first"), start("second one")
-	if _, err := resumePart(t.Context(), dest, 100); err == nil {
+	if _, err := resumePart(t.Context(), dest.path, 100); err == nil {
 		t.Error("resumed from a file that is in use")
 	}
 	other := second.close(true)
@@ -105,7 +105,7 @@ func TestOnePartialFile(t *testing.T) {
 	if err := os.Rename(other, partial); err != nil {
 		t.Fatal(err)
 	}
-	p, err := resumePart(t.Context(), dest, 100)
+	p, err := resumePart(t.Context(), dest.path, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,11 +160,13 @@ func TestManyTransfersOfOneName(t *testing.T) {
 func TestUnsuitablePartialFiles(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "p")
+	write(t, filepath.Join(dir, "f"), "x")
 	for name, create := range map[string]func() error{
-		"link":      func() error { write(t, filepath.Join(dir, "f"), "x"); return os.Symlink("f", path) },
-		"directory": func() error { return os.Mkdir(path, 0o755) },
-		"pipe":      func() error { return syscall.Mkfifo(path, 0o644) },
-		"nothing":   func() error { return nil },
+		"link":        func() error { return os.Symlink("f", path) },
+		"directory":   func() error { return os.Mkdir(path, 0o755) },
+		"pipe":        func() error { return syscall.Mkfifo(path, 0o644) },
+		"second name": func() error { return os.Link(filepath.Join(dir, "f"), path) },
+		"nothing":     func() error { return nil },
 	} {
 		if err := create(); err != nil {
 			t.Fatal(err)
@@ -185,11 +187,16 @@ func TestUnsuitablePartialFiles(t *testing.T) {
 
 func TestPartialPath(t *testing.T) {
 	for in, want := range map[string]string{
-		"f":                              "f" + partialSuffix,
-		"/a/f":                           "/a/f" + partialSuffix,
-		"/a/" + strings.Repeat("é", 127): "/a/" + strings.Repeat("é", 120) + partialSuffix,
+		"f":                                      "f" + partialSuffix,
+		"/a/f":                                   "/a/f" + partialSuffix,
+		"/a/" + strings.Repeat("é", 127):         "/a/" + strings.Repeat("é", 120) + partialSuffix,
+		strings.Repeat("a", 241) + partialSuffix: strings.Repeat("a", 240) + partialSuffix,
+		"f" + partialSuffix:                      "f" + partialSuffix + partialSuffix,
 	} {
 		got := partialPath(in)
+		if got == in {
+			t.Errorf("%q is its own partial file", in)
+		}
 		if got != want || len(filepath.Base(got)) > maxName {
 			t.Errorf("partialPath(%q) = %q", in, got)
 		}
@@ -209,6 +216,90 @@ func TestResumeIgnoresFinishedFiles(t *testing.T) {
 		t.Fatal("accepted")
 	}
 	check(t, filepath.Join(dir, "notes"), "my notes")
+}
+
+// TestPartialFileIsTaken: what takes its place isn't what arrived.
+func TestPartialFileIsTaken(t *testing.T) {
+	dir := t.TempDir()
+	dest := destination{path: filepath.Join(dir, "f")}
+	p, err := createPart(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.WriteString(p, "what arrived")
+	write(t, filepath.Join(dir, "other"), "something else")
+	if err := os.Rename(filepath.Join(dir, "other"), p.path); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.store(dest); err == nil {
+		t.Error("no error")
+	}
+	for _, resumable := range []bool{false, true} {
+		if kept := p.close(resumable); kept != "" {
+			t.Errorf("claims to have kept %q", kept)
+		}
+	}
+	check(t, partialPath(dest.path), "something else")
+	if got := list(t, dir); got != "f"+partialSuffix {
+		t.Errorf("in the directory: %s", got)
+	}
+}
+
+// TestSenderDoesNotDecide: the receiver used to believe a sender that said it
+// has the same start of the file, and the sender learned its hash.
+func TestSenderDoesNotDecide(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "f"+partialSuffix), "from someone else")
+	sender := func(ctx context.Context, s *rendezvous.Session) error {
+		key, err := transitKey(s)
+		if err != nil {
+			return err
+		}
+		tr, err := transit.New(transit.RoleSender, key, loopback)
+		if err != nil {
+			return err
+		}
+		defer tr.Close()
+		hints := tr.Hints()
+		if err := send(ctx, s, message{Transit: &hints, Offer: &offer{File: &fileOffer{Filename: "f", Filesize: 17, Resumable: true}}}); err != nil {
+			return err
+		}
+		for {
+			m, err := receive(ctx, s)
+			if err != nil {
+				return err
+			}
+			if m.Answer == nil {
+				continue
+			}
+			if m.Answer.Resume == nil || m.Answer.Resume.Offset != 17 {
+				t.Errorf("answer %+v", m.Answer)
+			}
+			break
+		}
+		pipe, err := tr.Connect(ctx)
+		if err != nil {
+			return err
+		}
+		defer pipe.Close()
+		if err := sendRecord(pipe, map[string]any{"resume": true, "sha256": strings.Repeat("0", 64)}); err != nil {
+			return err
+		}
+		var reply resumeReply
+		if err := receiveRecord(pipe, &reply); err != nil || reply.Resume {
+			t.Errorf("reply %+v, %v", reply, err)
+		}
+		return errors.New("caught")
+	}
+	opts := receiveOptions(dir)
+	opts.Resume = true
+	if _, err := exchange(t, sender, opts); err == nil {
+		t.Error("no error")
+	}
+	check(t, filepath.Join(dir, "f"+partialSuffix), "from someone else")
+	if exists(filepath.Join(dir, "f")) {
+		t.Error("saved something that never arrived")
+	}
 }
 
 // TestAnotherPartialFile: a transfer without --resume leaves it alone, and says

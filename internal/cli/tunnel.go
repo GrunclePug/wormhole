@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/grunclepug/wormhole/internal/rendezvous"
+	"github.com/grunclepug/wormhole/internal/safe"
 	"github.com/grunclepug/wormhole/internal/transit"
 	"github.com/grunclepug/wormhole/internal/tunnel"
 )
@@ -25,8 +26,9 @@ for the other side. The other side runs the second form and connects to its own
 port instead. It can reach that one port and nothing else.
 
 A port can also be <host>:<port>. Without a host, it is this machine only. With
---stdio, the command ends when the shared port closes the connection. Both sides
-must use this program.`,
+--stdio, the command ends when both its input and what the shared port sends have
+ended, or if you type the input, as soon as the port has nothing more to send.
+Both sides must use this program.`,
 	setup: func(f *flags) runFunc {
 		var o sessionOptions
 		var listen string
@@ -102,14 +104,20 @@ func (o *sessionOptions) joinTunnel(ctx context.Context, a *app, listen string) 
 	if err != nil {
 		return err
 	}
-	if !tunnel.IsLoopback(ln.Addr()) {
-		fmt.Fprintf(a.err, "Warning: other machines can connect to %s too.\n", ln.Addr())
-	}
-	if o.silent && strings.HasSuffix(addr, ":0") {
-		fmt.Fprintln(a.err, ln.Addr())
-	}
-	fmt.Fprintf(o.status(a), "Connected. Use %s to reach the other side. Press Ctrl+C to stop.\n", ln.Addr())
+	o.announce(a, ln.Addr(), strings.HasSuffix(addr, ":0"))
 	return o.tunnelEnded(a, t.Listen(ctx, ln))
+}
+
+// announce tells the user where the tunnel begins. A script only needs to know
+// if it had us choose the port.
+func (o *sessionOptions) announce(a *app, addr net.Addr, chosen bool) {
+	if !tunnel.IsLoopback(addr) {
+		fmt.Fprintf(a.err, "Warning: other machines can connect to %s too.\n", addr)
+	}
+	if o.silent && chosen {
+		fmt.Fprintln(a.err, addr)
+	}
+	fmt.Fprintf(o.status(a), "Connected. Use %s to reach the other side. Press Ctrl+C to stop.\n", addr)
 }
 
 func (o *sessionOptions) pipeTunnel(ctx context.Context, a *app) error {
@@ -121,7 +129,11 @@ func (o *sessionOptions) pipeTunnel(ctx context.Context, a *app) error {
 	if err != nil {
 		return err
 	}
-	return t.Pipe(ctx, a.in, a.out)
+	out := a.out
+	if isTerminal(out) {
+		out = &safe.Writer{W: out}
+	}
+	return t.Pipe(ctx, a.in, out, isTerminal(a.in))
 }
 
 // openTunnel turns sess into a tunnel. It closes sess, which has done its job.

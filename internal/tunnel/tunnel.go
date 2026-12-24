@@ -70,7 +70,7 @@ type Tunnel struct {
 	ctx    context.Context // done once the connection is gone
 	cancel context.CancelFunc
 	conns  sync.WaitGroup
-	open   atomic.Int32 // connections that Forward has made
+	open   atomic.Int32 // connections that Forward or Listen handles
 }
 
 // Host connects to the client. Follow it with Forward.
@@ -86,6 +86,16 @@ func Join(ctx context.Context, sess *rendezvous.Session, opts transit.Options) (
 type hintsMessage struct {
 	Transit transit.Hints `json:"transit"`
 	Error   *string       `json:"error,omitempty"` // instead, if the peer gave up
+}
+
+func parse(data []byte) (m hintsMessage, err error) {
+	if err := json.Unmarshal(data, &m); err != nil {
+		return m, fmt.Errorf("the other side sent something unexpected: %w", err)
+	}
+	if m.Error != nil {
+		return m, fmt.Errorf("the other side gave up: %.200q", *m.Error)
+	}
+	return m, nil
 }
 
 func connect(ctx context.Context, sess *rendezvous.Session, role transit.Role, opts transit.Options,
@@ -110,15 +120,17 @@ func connect(ctx context.Context, sess *rendezvous.Session, role transit.Role, o
 	if data, err = sess.ReceiveAppMessage(ctx); err != nil {
 		return nil, err
 	}
-	var peer hintsMessage
-	if err := json.Unmarshal(data, &peer); err != nil {
-		return nil, fmt.Errorf("the other side sent something unexpected: %w", err)
-	}
-	if peer.Error != nil {
-		return nil, fmt.Errorf("the other side gave up: %.200q", *peer.Error)
+	peer, err := parse(data)
+	if err != nil {
+		return nil, err
 	}
 	tr.AddPeerHints(peer.Transit)
-	pipe, err := tr.Connect(ctx)
+	watched, stop := sess.Watch(ctx, func(data []byte) error {
+		_, err := parse(data)
+		return err
+	})
+	pipe, err := tr.Connect(watched)
+	stop()
 	if err != nil {
 		return nil, err
 	}
@@ -154,16 +166,13 @@ func (t *Tunnel) Close() {
 	t.conns.Wait()
 }
 
-// hangUp says goodbye and closes the connection. Without the goodbye, the other
-// side takes it for a failure.
+// hangUp says goodbye and gives the other side a second to close the
+// connection. If we closed it first, whatever is still on its way to us would
+// turn that into a failure, and the goodbye might get lost.
 func (t *Tunnel) hangUp() {
-	said := make(chan struct{})
-	go func() {
-		_ = t.mux.GoAway()
-		close(said)
-	}()
+	go t.mux.GoAway()
 	select {
-	case <-said:
+	case <-t.mux.CloseChan():
 	case <-time.After(time.Second):
 	}
 	_ = t.mux.Close()
@@ -196,11 +205,7 @@ func (t *Tunnel) Forward(ctx context.Context, target string, status io.Writer) e
 	defer t.Close()
 	defer t.closeOnCancel(ctx)()
 	for {
-		// A stream can outlive its connection, if the client doesn't close it,
-		// and the other way around, if the client resets it.
-		for (t.mux.NumStreams() >= maxConns || t.open.Load() >= maxConns) && t.ctx.Err() == nil {
-			time.Sleep(20 * time.Millisecond)
-		}
+		t.awaitRoom()
 		s, err := t.mux.AcceptStream()
 		if err != nil {
 			return t.ended(ctx)
@@ -222,6 +227,15 @@ func (t *Tunnel) Forward(ctx context.Context, target string, status io.Writer) e
 	}
 }
 
+// awaitRoom waits until there are fewer than maxConns connections. A stream can
+// outlive its connection, if the client doesn't close it, and the other way
+// around, if the client resets it.
+func (t *Tunnel) awaitRoom() {
+	for (t.mux.NumStreams() >= maxConns || t.open.Load() >= maxConns) && t.ctx.Err() == nil {
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // Listen passes connections to ln through the tunnel, until ctx ends or the
 // host leaves. It closes ln.
 func (t *Tunnel) Listen(ctx context.Context, ln net.Listener) error {
@@ -231,6 +245,7 @@ func (t *Tunnel) Listen(ctx context.Context, ln net.Listener) error {
 	defer context.AfterFunc(t.ctx, func() { ln.Close() })()
 
 	for {
+		t.awaitRoom()
 		conn, err := ln.Accept()
 		switch {
 		case err == nil:
@@ -242,7 +257,9 @@ func (t *Tunnel) Listen(ctx context.Context, ln net.Listener) error {
 		default:
 			return fmt.Errorf("accepting connections: %w", err)
 		}
+		t.open.Add(1)
 		t.conns.Go(func() {
+			defer t.open.Add(-1)
 			s, err := t.mux.OpenStream()
 			if err != nil {
 				bridge.Abort(conn.(*net.TCPConn))
@@ -254,8 +271,10 @@ func (t *Tunnel) Listen(ctx context.Context, ln net.Listener) error {
 }
 
 // Pipe opens one connection through the tunnel and joins it to in and out. It
-// returns when the target has finished sending, whether or not in has ended.
-func (t *Tunnel) Pipe(ctx context.Context, in io.Reader, out io.Writer) error {
+// returns when both directions are done. The target may finish first and still
+// read, so when it does, Pipe closes out, if it can, and goes on with in. But
+// if in is a user, who can't know that, it returns.
+func (t *Tunnel) Pipe(ctx context.Context, in io.Reader, out io.Writer, isUser bool) error {
 	defer t.Close()
 	defer t.closeOnCancel(ctx)()
 
@@ -263,28 +282,49 @@ func (t *Tunnel) Pipe(ctx context.Context, in io.Reader, out io.Writer) error {
 	if err != nil {
 		return t.ended(ctx)
 	}
-	s := &stream{Stream: ys}
+	s := newStream(ys, func() {})
 	defer s.Close()
 	// Nothing can interrupt a read from in, so this may outlive us.
-	sendErr := make(chan error, 1)
+	sent := make(chan error, 1)
 	go func() {
 		_, err := io.Copy(s, in)
 		if err == nil {
 			err = s.CloseWrite()
 		}
+		sent <- err
 		if err != nil {
-			sendErr <- err
 			_ = s.Close() // the other side then does the same
 		}
 	}()
-	_, err = io.Copy(out, s)
-	switch {
-	case errors.Is(err, errBrokeOff) && t.mux.IsClosed(), ctx.Err() != nil:
-		return t.ended(ctx)
-	case errors.Is(err, errBrokeOff):
+
+	if _, err = io.Copy(out, s); err == nil && !isUser {
+		if c, ok := out.(io.Closer); ok {
+			_ = c.Close()
+		}
 		select {
-		case why := <-sendErr:
-			return fmt.Errorf("%w (%w)", err, why)
+		case err = <-sent:
+		case <-t.ctx.Done():
+			err = errBrokeOff
+		}
+		if err == nil {
+			// The host closes the stream when the target has everything.
+			select {
+			case <-s.closed:
+				return nil
+			case <-t.ctx.Done():
+				err = errBrokeOff
+			}
+		}
+	}
+	switch {
+	case ctx.Err() != nil, err == errBrokeOff && t.mux.IsClosed():
+		return t.ended(ctx)
+	case err == errBrokeOff:
+		select {
+		case why := <-sent:
+			if why != nil && why != errBrokeOff {
+				return why // reading in failed
+			}
 		default:
 		}
 	}
@@ -294,5 +334,5 @@ func (t *Tunnel) Pipe(ctx context.Context, in io.Reader, out io.Writer) error {
 func (t *Tunnel) join(conn net.Conn, s *yamux.Stream) {
 	tcp := conn.(*net.TCPConn)
 	defer context.AfterFunc(t.ctx, func() { bridge.Abort(tcp) })()
-	bridge.Join(tcp, &stream{Stream: s, abandoned: func() { bridge.Abort(tcp) }})
+	bridge.Join(tcp, newStream(s, func() { bridge.Abort(tcp) }))
 }

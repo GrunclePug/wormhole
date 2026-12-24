@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -28,12 +27,11 @@ const (
 	idleLimit    = 11 * time.Minute
 	pruneEvery   = time.Minute
 	pingEvery    = time.Minute
-	writeTimeout = time.Minute
+	writeTimeout = time.Minute // for one chunk
 )
 
 // limits keep the relay from running out of memory, whatever its clients do.
 type limits struct {
-	clients   int
 	mailboxes int
 	mailbox   int   // bytes stored in one mailbox
 	stored    int   // bytes stored in all of them
@@ -41,7 +39,6 @@ type limits struct {
 }
 
 var defaultLimits = limits{
-	clients:   4096,
 	mailboxes: 100_000,
 	mailbox:   32 << 20,
 	stored:    256 << 20,
@@ -57,9 +54,11 @@ var (
 // mailboxServer introduces pairs of clients to each other. Each claims the same
 // nameplate, which names a mailbox, and they exchange messages through that.
 type mailboxServer struct {
-	limits  limits
-	clients atomic.Int64
-	reading atomic.Int64
+	limits limits
+
+	readMu  sync.Mutex
+	reading map[*client]int64 // bytes of each unfinished request
+	readSum int64
 
 	mu         sync.Mutex
 	nameplates map[key]*nameplate
@@ -90,12 +89,11 @@ type mailbox struct {
 type entry []byte
 
 // client is one WebSocket connection. Its fields are guarded by
-// mailboxServer.mu, except for the first four.
+// mailboxServer.mu, except for the first three.
 type client struct {
-	conn    *websocket.Conn
-	cancel  context.CancelFunc // ends the connection
-	wake    chan struct{}      // there may be something to deliver
-	reading int64              // what its current request adds to mailboxServer.reading
+	conn   *websocket.Conn
+	cancel context.CancelFunc // ends the connection
+	wake   chan struct{}      // there may be something to deliver
 
 	app, side string
 	nameplate string
@@ -112,17 +110,13 @@ type client struct {
 func newMailboxServer() *mailboxServer {
 	return &mailboxServer{
 		limits:     defaultLimits,
+		reading:    make(map[*client]int64),
 		nameplates: make(map[key]*nameplate),
 		mailboxes:  make(map[key]*mailbox),
 	}
 }
 
 func (s *mailboxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	defer s.clients.Add(-1)
-	if s.clients.Add(1) > int64(s.limits.clients) {
-		http.Error(w, "too many clients", http.StatusServiceUnavailable)
-		return
-	}
 	// Nothing here depends on who the browser user is, so any origin may
 	// connect, as with the reference server.
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
@@ -195,18 +189,45 @@ func (s *mailboxServer) read(ctx context.Context, c *client) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if len(data) > freeFrame {
-			c.reading += int64(n)
-			if s.reading.Add(int64(n)) > s.limits.reading {
-				return nil, errFull
-			}
+		if len(data) > freeFrame && !s.countReading(c, int64(n)) {
+			return nil, errFull
 		}
 	}
 }
 
+// countReading adds n bytes to c's request. If that is more than the relay has
+// room for, whoever has the largest request has to go. It returns false if that
+// is c.
+func (s *mailboxServer) countReading(c *client, n int64) bool {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	s.reading[c] += n
+	s.readSum += n
+	for s.readSum > s.limits.reading {
+		largest := c
+		for other, size := range s.reading {
+			if size > s.reading[largest] {
+				largest = other
+			}
+		}
+		if largest == c {
+			return false
+		}
+		largest.cancel()
+		s.forgetReading(largest)
+	}
+	return true
+}
+
 func (s *mailboxServer) doneReading(c *client) {
-	s.reading.Add(-c.reading)
-	c.reading = 0
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	s.forgetReading(c)
+}
+
+func (s *mailboxServer) forgetReading(c *client) {
+	s.readSum -= s.reading[c]
+	delete(s.reading, c)
 }
 
 func (c *client) send(ctx context.Context, v any) error {
@@ -218,14 +239,17 @@ func (c *client) send(ctx context.Context, v any) error {
 }
 
 func (c *client) write(ctx context.Context, data []byte) error {
-	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	timeout := time.AfterFunc(writeTimeout, cancel)
+	defer timeout.Stop()
 	w, err := c.conn.Writer(ctx, websocket.MessageText)
 	if err != nil {
 		return err
 	}
 	// In pieces, so that answers to pings can go in between.
 	for chunk := range slices.Chunk(data, chunkSize) {
+		timeout.Reset(writeTimeout)
 		if _, err := w.Write(chunk); err != nil {
 			return err
 		}
@@ -391,7 +415,7 @@ func (s *mailboxServer) openSide(c *client, id string) (*mailbox, error) {
 	k := key{c.app, id}
 	box := s.mailboxes[k]
 	if box == nil {
-		if len(s.mailboxes) >= s.limits.mailboxes {
+		if len(s.mailboxes) >= s.limits.mailboxes && !s.dropAbandoned() {
 			return nil, errFull
 		}
 		box = &mailbox{sides: make(map[string]bool)}
@@ -440,13 +464,14 @@ func (s *mailboxServer) add(c *client, req request) error {
 	if box.size+len(msg) > s.limits.mailbox {
 		return errFull
 	}
-	// If someone fills up the relay, it is their mailbox that has to go, or
-	// this one if it is as large.
+	// If someone fills up the relay, it is their mailbox that has to go. If
+	// that is this one, it gets no more.
 	for s.stored+len(msg) > s.limits.stored {
-		s.evictLargest()
-	}
-	if c.box == nil {
-		return errFull
+		k, size := s.largest()
+		if box.size+len(msg) >= size {
+			return errFull
+		}
+		s.deleteMailbox(k)
 	}
 	box.log = append(box.log, msg)
 	box.size += len(msg)
@@ -458,15 +483,30 @@ func (s *mailboxServer) add(c *client, req request) error {
 	return nil
 }
 
-func (s *mailboxServer) evictLargest() {
-	var largest key
-	size := -1
+func (s *mailboxServer) largest() (largest key, size int) {
 	for k, box := range s.mailboxes {
 		if box.size > size {
 			largest, size = k, box.size
 		}
 	}
-	s.deleteMailbox(largest)
+	return largest, size
+}
+
+// dropAbandoned makes room for a mailbox by dropping the one that nobody has
+// been connected to for the longest time, if there is any.
+func (s *mailboxServer) dropAbandoned() bool {
+	var oldest key
+	var touched time.Time
+	for k, box := range s.mailboxes {
+		if len(box.listeners) == 0 && (touched.IsZero() || box.touched.Before(touched)) {
+			oldest, touched = k, box.touched
+		}
+	}
+	if touched.IsZero() {
+		return false
+	}
+	s.deleteMailbox(oldest)
+	return true
 }
 
 // trim forgets old messages of a long conversation once both sides have them.

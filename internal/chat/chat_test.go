@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,10 +18,16 @@ import (
 
 func newSessions(t *testing.T) (ctx context.Context, a, b *rendezvous.Session) {
 	t.Helper()
+	return newSessionsVia(t, func(url string) string { return url })
+}
+
+// newSessionsVia has a use the address that via returns for the relay's.
+func newSessionsVia(t *testing.T, via func(url string) string) (ctx context.Context, a, b *rendezvous.Session) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	t.Cleanup(cancel)
 	url, _ := relaytest.Start(t)
-	open := func() *rendezvous.Session {
+	open := func(url string) *rendezvous.Session {
 		s, err := rendezvous.NewSessionWithCode(ctx, url, "test", "1-a-b")
 		if err != nil {
 			t.Fatal(err)
@@ -27,7 +35,7 @@ func newSessions(t *testing.T) (ctx context.Context, a, b *rendezvous.Session) {
 		t.Cleanup(func() { s.Close(ctx, "") })
 		return s
 	}
-	a, b = open(), open()
+	a, b = open(via(url)), open(url)
 	errc := make(chan error, 1)
 	go func() { _, err := a.EstablishKey(ctx); errc <- err }()
 	if _, err := b.EstablishKey(ctx); err != nil {
@@ -123,6 +131,69 @@ func TestSilentPipe(t *testing.T) {
 	}
 }
 
+// TestSlowConnection: a chat used to end as soon as the last line was on its way.
+// Closing the connection could then cut it off, and nobody noticed.
+func TestSlowConnection(t *testing.T) {
+	var slow sync.Mutex // while locked, nothing gets through
+	ctx, sa, sb := newSessionsVia(t, func(url string) string {
+		addr := strings.TrimSuffix(strings.TrimPrefix(url, "ws://"), "/v1")
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			defer ln.Close()
+			us, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer us.Close()
+			server, err := net.Dial("tcp", addr)
+			if err != nil {
+				return
+			}
+			defer server.Close()
+			go io.Copy(us, server)
+			for buf := make([]byte, 1000); ; {
+				n, err := us.Read(buf)
+				slow.Lock()
+				server.Write(buf[:n])
+				slow.Unlock()
+				if err != nil {
+					return
+				}
+			}
+		}()
+		return "ws://" + ln.Addr().String() + "/v1"
+	})
+	a, b := start(ctx, sa, true, false), start(ctx, sb, true, true)
+	slow.Lock()
+	io.WriteString(a.in, "one\ntwo\n")
+	a.in.Close()
+	select {
+	case err := <-a.done:
+		t.Errorf("it left before anything had arrived: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	slow.Unlock()
+	b.expect(t, "one")
+	b.expect(t, "two")
+	if err := errors.Join(a.wait(t), b.wait(t)); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestConnectionLostAtTheEnd: the other side may not have everything.
+func TestConnectionLostAtTheEnd(t *testing.T) {
+	ctx, sa, _ := newSessions(t)
+	sa.Close(ctx, "")
+	a := start(ctx, sa, true, false)
+	a.in.Close()
+	if err := a.wait(t); err == nil {
+		t.Error("no error")
+	}
+}
+
 func TestPeerCannotControlTheTerminal(t *testing.T) {
 	ctx, sa, sb := newSessions(t)
 	b := start(ctx, sb, false, true)
@@ -169,7 +240,7 @@ func TestInputNotUTF8(t *testing.T) {
 func TestPeerLeavesEarly(t *testing.T) {
 	ctx, sa, sb := newSessions(t)
 	a := start(ctx, sa, true, false)
-	if err := leave(ctx, sb); err != nil {
+	if err := send(ctx, sb, message{Type: typeLeave}); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.wait(t); err == nil || !strings.Contains(err.Error(), "before the end") {
@@ -190,7 +261,9 @@ func TestOutputFails(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	a.expect(t, "[you]  hello")
-	if err := a.wait(t); err != nil { // because the other side said goodbye
-		t.Error(err)
+	select {
+	case err := <-a.done:
+		t.Errorf("the other side thinks that it went well: %v", err)
+	case <-time.After(50 * time.Millisecond):
 	}
 }

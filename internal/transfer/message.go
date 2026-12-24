@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sync"
 	"time"
 
 	"github.com/grunclepug/wormhole/internal/rendezvous"
@@ -59,16 +58,21 @@ type answer struct {
 	Resume     *resume `json:"resume,omitempty"`
 }
 
-// resume asks the sender to skip what the receiver already has. The hash lets
-// the sender check that it is the start of the same file. The sender's first
-// record is then a resumeReply.
+// resume says how much of the file the receiver may already have. The first two
+// records of the transfer then settle whether that is so: the sender's is a
+// resumeCheck, and the receiver's a resumeReply.
 type resume struct {
-	Offset int64  `json:"offset"`
-	SHA256 string `json:"sha256"`
+	Offset int64 `json:"offset"`
+}
+
+// resumeCheck has the hash of as much of the file. The receiver doesn't show its
+// own, because what it has could be from someone else.
+type resumeCheck struct {
+	SHA256 string `json:"sha256"` // empty if the file is shorter
 }
 
 type resumeReply struct {
-	Resume bool `json:"resume"` // false: the file is sent from the start
+	Resume bool `json:"resume"` // false: send the file from the start
 }
 
 // ack is the receiver's last record, once everything is safely stored.
@@ -87,43 +91,30 @@ func send(ctx context.Context, sess *rendezvous.Session, m message) error {
 
 // receive returns the peer's next message, or the error the peer reports in it.
 func receive(ctx context.Context, sess *rendezvous.Session) (message, error) {
-	var m message
 	data, err := sess.ReceiveAppMessage(ctx)
 	if err != nil {
-		return m, err
+		return message{}, err
 	}
+	return parse(data)
+}
+
+func parse(data []byte) (m message, err error) {
 	if err := json.Unmarshal(data, &m); err != nil {
 		return m, fmt.Errorf("the other side sent something unexpected: %w", err)
 	}
 	if m.Error != nil {
-		return m, gaveUp(*m.Error)
+		return m, fmt.Errorf("the other side gave up: %.200q", *m.Error)
 	}
 	return m, nil
 }
 
-// gaveUp is the peer's reason for ending the transfer.
-type gaveUp string
-
-func (g gaveUp) Error() string { return fmt.Sprintf("the other side gave up: %.200q", string(g)) }
-
 // connect connects tr, unless the peer gives up in the meantime.
 func connect(ctx context.Context, sess *rendezvous.Session, tr *transit.Transit) (*transit.RecordPipe, error) {
-	ctx, cancel := context.WithCancelCause(ctx)
-	var watch sync.WaitGroup
-	watch.Go(func() {
-		for {
-			_, err := receive(ctx, sess)
-			var reason gaveUp
-			if errors.As(err, &reason) {
-				cancel(reason)
-			}
-			if err != nil {
-				return // without the mailbox, we may still get through
-			}
-		}
+	ctx, stop := sess.Watch(ctx, func(data []byte) error {
+		_, err := parse(data)
+		return err
 	})
-	defer watch.Wait()
-	defer cancel(nil)
+	defer stop()
 	return tr.Connect(ctx)
 }
 

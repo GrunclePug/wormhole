@@ -180,22 +180,63 @@ func TestHintsWeDontUnderstand(t *testing.T) {
 // TestTooManyHints: a few megabytes of hints used to take up hundreds.
 func TestTooManyHints(t *testing.T) {
 	many := func(s string) string { return strings.Repeat(s+",", 1000) + s }
-	relays := `{"type":"relay-v1","hints":[` + many(`{"type":"direct-tcp-v1","hostname":"h","port":1}`) + `]}`
+	direct := `{"type":"direct-tcp-v1","hostname":"h","port":1}`
+	long := []string{
+		`{"type":"relay-v1","hints":[` + many(direct) + `]}`,
+		`{"type":"direct-tcp-v1","port":1,"hostname":"` + strings.Repeat("h", maxHint) + `"}`,
+	}
 	var h Hints
-	if err := json.Unmarshal([]byte(`{"hints-v1":[`+many(relays)+`]}`), &h); err != nil {
+	if err := json.Unmarshal([]byte(`{"hints-v1":[`+strings.Join(long, ",")+","+many(direct)+`]}`), &h); err != nil {
 		t.Fatal(err)
 	}
-	if got := h.Trim().Hints; len(got) != maxHints || cap(got) > 2*maxHints {
-		t.Errorf("Trim keeps %d hints, with room for %d", len(got), cap(got))
+	if got := h.Trim().Hints; len(got) != maxHints || cap(got) > 2*maxHints || string(got[0]) != direct {
+		t.Errorf("Trim keeps %d hints, with room for %d, and first %.100s", len(got), cap(got), got[0])
 	}
 	s, _ := newPair(t, Options{Listen: loopback}, Options{Listen: loopback})
 	s.AddPeerHints(h)
-	if len(s.peer) != maxHints {
-		t.Errorf("%d hints", len(s.peer))
+	s.AddPeerHints(h)
+	if len(s.peer) != maxHints || s.peer[0].Hostname != "h" {
+		t.Errorf("%d hints, the first of them %.100v", len(s.peer), s.peer[0])
 	}
-	for _, p := range s.peer {
-		if len(p.Hints) != maxHints || cap(p.Hints) > 2*maxHints {
-			t.Fatalf("a hint has %d addresses, with room for %d", len(p.Hints), cap(p.Hints))
+}
+
+// TestManyStrangers: anyone on the network could use up our file descriptors.
+func TestManyStrangers(t *testing.T) {
+	opts := Options{Relay: deadRelay, Listen: loopback}
+	s, r := newPair(t, opts, opts)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	s.AddPeerHints(overTheWire(t, r.Hints()))
+	sender := connect(ctx, s)
+	var greeted int
+	for i := range maxStrangers + 10 {
+		c, err := net.Dial("tcp", s.listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		wait := 5 * time.Second
+		if i >= maxStrangers {
+			wait = 10 * time.Millisecond
+		}
+		c.SetReadDeadline(time.Now().Add(wait))
+		if _, err := c.Read(make([]byte, 1)); err == nil {
+			greeted++
+		}
+		if i == 0 {
+			c.Close() // makes room for one more
+		}
+	}
+	if greeted != maxStrangers+1 {
+		t.Errorf("%d handshakes at once", greeted-1)
+	}
+	// They don't stop the sender from reaching the receiver.
+	receiver := connect(ctx, r)
+	for _, side := range []<-chan *RecordPipe{sender, receiver} {
+		if p := <-side; p == nil {
+			t.Error("not connected")
+		} else {
+			p.Close()
 		}
 	}
 }

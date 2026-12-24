@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/grunclepug/wormhole/internal/relay/relaytest"
@@ -201,6 +202,42 @@ func TestLeaving(t *testing.T) {
 	}
 }
 
+// TestStopWhileBusy: what was still on its way used to turn a normal end into
+// "connection reset by peer" for the other side.
+func TestStopWhileBusy(t *testing.T) {
+	for range 5 {
+		ctx := testContext(t)
+		hostCtx, stopHost := context.WithCancel(ctx)
+		defer stopHost()
+		h, c := connectPair(t, ctx)
+		arrived := make(chan error, 1)
+		go h.Forward(hostCtx, target(t, func(c *net.TCPConn) {
+			io.ReadFull(c, make([]byte, 1<<20))
+			arrived <- nil
+			io.Copy(io.Discard, c)
+		}), io.Discard)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := make(chan error, 1)
+		go func() { client <- c.Listen(ctx, ln) }()
+		conn := dial(t, ln.Addr().String())
+		go func() {
+			for buf := make([]byte, 64<<10); ; {
+				if _, err := conn.Write(buf); err != nil {
+					return
+				}
+			}
+		}()
+		waitFor(t, "the upload", arrived)
+		stopHost()
+		if err := waitFor(t, "the client", client); err != ErrPeerLeft {
+			t.Errorf("got %v", err)
+		}
+	}
+}
+
 // TestAbortedDownload: yamux doesn't tell the host that nobody reads any more.
 func TestAbortedDownload(t *testing.T) {
 	for _, finishFirst := range []bool{false, true} {
@@ -340,6 +377,25 @@ func TestConnectionLimit(t *testing.T) {
 	}
 }
 
+// TestListenerLimit has a program at the client's end open connections without
+// end. Every one of them used to get a goroutine and a file descriptor.
+func TestListenerLimit(t *testing.T) {
+	ctx := testContext(t)
+	_, client := connectPair(t, ctx) // a host that accepts nothing
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go client.Listen(ctx, ln)
+	for range maxConns + 100 {
+		dial(t, ln.Addr().String())
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := client.open.Load(); n != maxConns {
+		t.Errorf("%d connections at once", n)
+	}
+}
+
 // frame builds a yamux frame.
 func frame(kind byte, flags uint16, id, length uint32) []byte {
 	b := binary.BigEndian.AppendUint16([]byte{0, kind}, flags)
@@ -404,6 +460,28 @@ func TestPingFlood(t *testing.T) {
 	if err := waitFor(t, "the host", done); !errors.Is(err, errPings) {
 		t.Errorf("got %v", err)
 	}
+}
+
+// TestPingsOverTime: a tunnel that has been open for days must not let more
+// through at once.
+func TestPingsOverTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &line{}
+		ping := frame(framePing, flagSYN, 0, 1)
+		for range 1000 {
+			if err := l.scan(ping); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(30 * time.Second)
+		}
+		time.Sleep(24 * time.Hour)
+		if err := l.scan(bytes.Repeat(ping, maxPings)); err != nil {
+			t.Error(err)
+		}
+		if err := l.scan(ping); err != errPings {
+			t.Errorf("got %v", err)
+		}
+	})
 }
 
 // TestScan feeds the same frames in pieces of every size.
@@ -474,6 +552,35 @@ func TestGoneAfterHalfClose(t *testing.T) {
 	waitFor(t, "the target", ended)
 }
 
+// TestPeerGivesUpWhileConnecting: it used to take a minute to find out.
+func TestPeerGivesUpWhileConnecting(t *testing.T) {
+	ctx := testContext(t)
+	url, _ := relaytest.Start(t)
+	open := func() *rendezvous.Session {
+		s, err := rendezvous.NewSessionWithCode(ctx, url, "test", "1-a-b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close(ctx, "") })
+		return s
+	}
+	us, peer := open(), open()
+	go func() {
+		if _, err := peer.EstablishKey(ctx); err != nil {
+			return
+		}
+		peer.SendAppMessage(ctx, []byte(`{"transit":{}}`))
+		time.Sleep(200 * time.Millisecond)
+		peer.SendAppMessage(ctx, []byte(`{"error":"cancelled"}`))
+	}()
+	if _, err := us.EstablishKey(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Join(ctx, us, loopback); err == nil || !strings.Contains(err.Error(), `gave up: "cancelled"`) {
+		t.Errorf("got %v", err)
+	}
+}
+
 // TestPipe is what ssh uses: it must end when the server is done, though
 // nothing closes its input. It used to hang.
 func TestPipe(t *testing.T) {
@@ -491,18 +598,66 @@ func TestPipe(t *testing.T) {
 	go io.WriteString(inW, "hello")
 	var out bytes.Buffer
 	done := make(chan error, 1)
-	go func() { done <- client.Pipe(ctx, in, &out) }()
+	go func() { done <- client.Pipe(ctx, in, &out, true) }()
 	if err := waitFor(t, "Pipe", done); err != nil || out.String() != "HELLO" {
 		t.Fatalf("got %q, %v", out.String(), err)
 	}
 }
+
+type closableBuffer struct {
+	bytes.Buffer
+	closed chan struct{}
+}
+
+func (b *closableBuffer) Close() error { close(b.closed); return nil }
+
+// TestPipeHalfClose: a target that finishes first used to end the upload to it,
+// which looked like a success.
+func TestPipeHalfClose(t *testing.T) {
+	const size = 2 << 20
+	ctx := testContext(t)
+	host, client := connectPair(t, ctx)
+	got := make(chan int64, 1)
+	go host.Forward(ctx, target(t, func(c *net.TCPConn) {
+		io.WriteString(c, "bye")
+		c.CloseWrite()
+		time.Sleep(50 * time.Millisecond)
+		n, _ := io.Copy(io.Discard, c)
+		got <- n
+	}), io.Discard)
+
+	in, inW := io.Pipe()
+	out := &closableBuffer{closed: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- client.Pipe(ctx, in, out, false) }()
+	<-out.closed // tells whoever reads it, such as ssh
+	inW.Write(make([]byte, size))
+	inW.Close()
+	if err := waitFor(t, "Pipe", done); err != nil || out.String() != "bye" {
+		t.Errorf("got %q, %v", out.String(), err)
+	}
+	if n := <-got; n != size {
+		t.Errorf("%d bytes arrived", n)
+	}
+
+	// If it closes the connection, the upload has failed.
+	host, client = connectPair(t, ctx)
+	go host.Forward(ctx, target(t, func(c *net.TCPConn) {}), io.Discard)
+	if err := client.Pipe(ctx, endless{}, io.Discard, false); err != errBrokeOff {
+		t.Errorf("target closed: %v", err)
+	}
+}
+
+type endless struct{}
+
+func (endless) Read(p []byte) (int, error) { return len(p), nil }
 
 func TestPipeFailure(t *testing.T) {
 	ctx := testContext(t)
 	quiet := target(t, func(c *net.TCPConn) { io.Copy(io.Discard, c) })
 	host, client := connectPair(t, ctx)
 	go host.Forward(ctx, "127.0.0.1:1", io.Discard)
-	if err := client.Pipe(ctx, strings.NewReader("hello"), io.Discard); !errors.Is(err, errBrokeOff) {
+	if err := client.Pipe(ctx, strings.NewReader("hello"), io.Discard, false); !errors.Is(err, errBrokeOff) {
 		t.Errorf("target down: %v", err)
 	}
 
@@ -511,14 +666,14 @@ func TestPipeFailure(t *testing.T) {
 	go host.Forward(hostCtx, target(t, func(c *net.TCPConn) { stopHost(); io.Copy(io.Discard, c) }), io.Discard)
 	in, inW := io.Pipe()
 	defer inW.Close()
-	if err := client.Pipe(ctx, in, io.Discard); !errors.Is(err, ErrPeerLeft) {
+	if err := client.Pipe(ctx, in, io.Discard, false); !errors.Is(err, ErrPeerLeft) {
 		t.Errorf("host stopped: %v", err)
 	}
 
 	// Such as when standard input is a directory.
 	host, client = connectPair(t, ctx)
 	go host.Forward(ctx, quiet, io.Discard)
-	if err := client.Pipe(ctx, iotest.ErrReader(errors.New("unreadable")), io.Discard); err == nil || !strings.Contains(err.Error(), "unreadable") {
+	if err := client.Pipe(ctx, iotest.ErrReader(errors.New("unreadable")), io.Discard, false); err == nil || !strings.Contains(err.Error(), "unreadable") {
 		t.Errorf("input fails: %v", err)
 	}
 }

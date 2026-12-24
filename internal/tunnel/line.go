@@ -16,12 +16,9 @@ const (
 	frameGoAway = 3
 )
 
-// yamux pings every 30 seconds, and starts a goroutine for every ping it gets.
-// That goroutine may have to wait to send the answer.
-const (
-	pingInterval = 5 * time.Second
-	extraPings   = 10
-)
+// maxPings is how many pings the peer may send in a minute. yamux sends two, but
+// starts a goroutine for every one it gets, which may have to wait to answer.
+const maxPings = 20
 
 var errPings = errors.New("it sends too many pings")
 
@@ -31,16 +28,20 @@ type line struct {
 	io.ReadWriteCloser
 
 	err     error // why reading failed
-	goodbye bool  // the peer has said that it is about to leave
+	goodbye bool  // the peer has said that it is leaving
 
 	header [frameHeader]byte
 	have   int    // bytes of header
 	skip   uint32 // bytes until the next header
 	pings  int
-	since  time.Time // of the first ping
+	since  time.Time // when we began to count pings
 }
 
 func (l *line) Read(p []byte) (int, error) {
+	if l.goodbye {
+		l.err = io.EOF // so that we close the connection, as the peer waits for
+		return 0, io.EOF
+	}
 	n, err := l.ReadWriteCloser.Read(p)
 	if floodErr := l.scan(p[:n]); floodErr != nil {
 		n, err = 0, floodErr
@@ -72,11 +73,10 @@ func (l *line) scan(p []byte) error {
 		case frameGoAway:
 			l.goodbye = true
 		case framePing:
-			if l.pings == 0 {
-				l.since = time.Now()
+			if time.Since(l.since) > time.Minute {
+				l.since, l.pings = time.Now(), 0
 			}
-			l.pings++
-			if l.pings > extraPings+int(time.Since(l.since)/pingInterval) {
+			if l.pings++; l.pings > maxPings {
 				return errPings
 			}
 		}

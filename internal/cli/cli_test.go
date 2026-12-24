@@ -106,7 +106,13 @@ var noInput = strings.NewReader("")
 
 // on returns the arguments for a command that uses the given relay.
 func on(url string, command string, args ...string) []string {
-	return append([]string{command, "--relay-url", url}, args...)
+	first := []string{command, "--relay-url", url}
+	switch command {
+	case "send", "receive", "tunnel", "ssh":
+		// Never the public one, even if a direct connection takes long.
+		first = append(first, "--transit-helper", "tcp:127.0.0.1:1")
+	}
+	return append(first, args...)
 }
 
 func TestText(t *testing.T) {
@@ -163,7 +169,7 @@ func TestPipeline(t *testing.T) {
 	url, _ := relaytest.Start(t)
 	data := strings.Repeat("binary \x00\xff data\n", 50_000)
 	send := start(t, strings.NewReader(data), "", on(url, "send", "-s", "-c", "7-a-b", "-")...)
-	recv := start(t, noInput, "", on(url, "receive", "-s", "-", "7-a-b")...)
+	recv := start(t, noInput, "", on(url, "receive", "-s", "-y", "-", "7-a-b")...)
 	if s, r := send.wait(t), recv.wait(t); s != 0 || r != 0 {
 		t.Fatalf("exit %d, %d\n%s\n%s", s, r, &send.err, &recv.err)
 	}
@@ -183,7 +189,7 @@ func TestVerify(t *testing.T) {
 		url, _ := relaytest.Start(t)
 		// --silent must not hide it, and the answer must not come from the input.
 		send := start(t, strings.NewReader("y\ny\n"), tt.answer, on(url, "send", "-s", "--verify", "-c", "7-a-b", "-")...)
-		recv := start(t, noInput, "y\n", on(url, "receive", "--verify", "-", "7-a-b")...)
+		recv := start(t, noInput, "y\n", on(url, "receive", "-y", "--verify", "-", "7-a-b")...)
 		s, r := send.wait(t), recv.wait(t)
 		if s != tt.exit || r != tt.exit {
 			t.Errorf("answer %q: exit %d, %d; want %d\n%s\n%s", tt.answer, s, r, tt.exit, &send.err, &recv.err)
@@ -215,6 +221,30 @@ func TestChatPipeline(t *testing.T) {
 	chat := start(t, strings.NewReader("one\ntwo\n"), "", on(url, "chat", "-s", code)...)
 	if c, l := chat.wait(t), listen.wait(t); c != 0 || l != 0 || listen.out.String() != "one\ntwo\n" {
 		t.Fatalf("exit %d, %d, received %q", c, l, listen.out.String())
+	}
+}
+
+// TestChatInputFails: the listener used to think that it had everything.
+func TestChatInputFails(t *testing.T) {
+	url, _ := relaytest.Start(t)
+	listen := start(t, noInput, "", on(url, "listen", "-s", "-c", "7-a-b")...)
+	chat := start(t, strings.NewReader("one\ncaf\xe9\n"), "", on(url, "chat", "-s", "7-a-b")...)
+	if c, l := chat.wait(t), listen.wait(t); c != exitFailure || l != exitFailure || listen.out.String() != "one\n" {
+		t.Fatalf("exit %d, %d, received %q", c, l, listen.out.String())
+	}
+}
+
+// TestInstructions: the other side needs some of our options too.
+func TestInstructions(t *testing.T) {
+	url, _ := relaytest.Start(t)
+	send := start(t, noInput, "", on(url, "send", "--text", "x", "--verify", "--appid", "my app")...)
+	want := `(?m)^    wormhole receive \S+ --relay-url ` + url + ` --appid 'my app' --verify$`
+	send.await(t, want)
+	send.stop()
+	send.wait(t)
+	o := sessionOptions{relayURL: rendezvous.DefaultRelayURL, appID: "a", usualAppID: "a"}
+	if got := o.forOtherSide(); got != "" {
+		t.Errorf("with the defaults: %q", got)
 	}
 }
 
@@ -276,15 +306,52 @@ func TestTunnel(t *testing.T) {
 	client.await(t, "connection has ended")
 }
 
-func TestTunnelWarnsAboutOtherInterfaces(t *testing.T) {
+func TestAnnounce(t *testing.T) {
+	addr := func(ip string) net.Addr { return &net.TCPAddr{IP: net.ParseIP(ip), Port: 80} }
+	const warning = "Warning: other machines can connect to 0.0.0.0:80 too.\n"
+	for _, tt := range []struct {
+		addr   net.Addr
+		chosen bool
+		want   string
+	}{
+		{addr("127.0.0.1"), false, ""},
+		{addr("127.0.0.1"), true, "127.0.0.1:80\n"}, // how else would a script know the port
+		{addr("0.0.0.0"), true, warning + "0.0.0.0:80\n"},
+	} {
+		a := &app{err: new(buffer)}
+		o := sessionOptions{silent: true}
+		o.announce(a, tt.addr, tt.chosen)
+		if got := a.err.(*buffer).String(); got != tt.want {
+			t.Errorf("%v: %q", tt.addr, got)
+		}
+	}
+}
+
+// TestStdioOnTerminal: like any other way to receive something.
+func TestStdioOnTerminal(t *testing.T) {
 	url, _ := relaytest.Start(t)
-	host := start(t, noInput, "", on(url, "tunnel", "-c", "7-a-b", echoServer(t))...)
-	client := start(t, noInput, "", on(url, "tunnel", "-s", "-l", "0.0.0.0:0", "7-a-b")...)
-	client.await(t, "Warning: other machines can connect")
-	client.await(t, `(?m)^\S+:[1-9]\d*$`) // how else would a script know the port
-	client.stop()
-	client.wait(t)
-	host.wait(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		if c, err := ln.Accept(); err == nil {
+			io.WriteString(c, "a\x1b[2Jb")
+			c.Close()
+		}
+	}()
+	host := start(t, noInput, "", on(url, "tunnel", "-c", "7-a-b", ln.Addr().String())...)
+	emulator, terminal := openPTY(t)
+	client := startApp(t, &app{in: terminal, out: terminal}, on(url, "tunnel", "--stdio", "7-a-b")...)
+	if h, c := host.wait(t), client.wait(t); h != 0 || c != 0 {
+		t.Fatalf("exit %d, %d\n%s", h, c, &client.err)
+	}
+	buf := make([]byte, 100)
+	n, err := emulator.Read(buf)
+	if got := string(buf[:n]); err != nil || got != `a\u{1b}[2Jb` {
+		t.Errorf("got %q, %v", got, err)
+	}
 }
 
 // TestSSH has a stand-in for ssh that runs the ProxyCommand the way ssh does.
@@ -382,8 +449,8 @@ func TestClip(t *testing.T) {
 func TestRelayCommand(t *testing.T) {
 	r := start(t, noInput, "", "relay", "--ws-port", "0", "--transit-port", "0")
 	m := r.await(t, `--relay-url (ws://127\.0\.0\.1:\d+/v1) --transit-helper (tcp:127\.0\.0\.1:\d+)`)
-	send := start(t, noInput, "", "send", "--relay-url", m[1], "--text", "x", "-c", "7-a-b")
-	recv := start(t, noInput, "", "receive", "--relay-url", m[1], "7-a-b")
+	send := start(t, noInput, "", on(m[1], "send", "--text", "x", "-c", "7-a-b")...)
+	recv := start(t, noInput, "", on(m[1], "receive", "7-a-b")...)
 	if s, r := send.wait(t), recv.wait(t); s != 0 || r != 0 {
 		t.Fatalf("exit %d, %d", s, r)
 	}
@@ -470,6 +537,9 @@ func TestUsageErrors(t *testing.T) {
 		if code := r.wait(t); code != exitUsage {
 			t.Errorf("wormhole %s: exit %d\n%s", args, code, &r.err)
 		}
+	}
+	if r := start(t, noInput, "", "send", ""); r.wait(t) != exitUsage { // an unset shell variable, say
+		t.Errorf("send with an empty path: %s", &r.err)
 	}
 	// Anything wrong with the source shows before there is a code.
 	r := start(t, noInput, "", "send", "/nonexistent")
@@ -644,7 +714,7 @@ func TestReceiveOnTerminal(t *testing.T) {
 	} {
 		emulator, terminal := openPTY(t)
 		send := start(t, strings.NewReader(tt.in), "", on(url, "send", "-c", "7-a-b", tt.send)...)
-		recv := startApp(t, &app{in: noInput, out: terminal}, on(url, "receive", tt.receive, "7-a-b")...)
+		recv := startApp(t, &app{in: noInput, out: terminal}, on(url, "receive", "-y", tt.receive, "7-a-b")...)
 		if s, r := send.wait(t), recv.wait(t); s != 0 || r != 0 {
 			t.Fatalf("exit %d, %d", s, r)
 		}

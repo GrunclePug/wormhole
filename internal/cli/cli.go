@@ -94,6 +94,9 @@ func Main(version string, args []string) int {
 }
 
 func (a *app) main(args []string) int {
+	if chosen, ok := menuArgs(); ok {
+		args = chosen
+	}
 	ctx, cancel := context.WithCancelCause(context.Background())
 	signals := make(chan os.Signal, 1)
 	for _, s := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {

@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -38,7 +39,7 @@ type ReceiveOptions struct {
 	// under the name the peer gave it.
 	Output string
 	// Accept skips the question whether to accept. It never lets the peer
-	// pick an existing file to overwrite.
+	// pick an existing file to overwrite, or a hidden name.
 	Accept bool
 	// Confirm asks the user a yes-or-no question. byDefault is the answer if
 	// they just press Enter.
@@ -128,11 +129,15 @@ func (r *receiver) permit(ctx context.Context, name, what string, size uint64, i
 	}
 	st, err := os.Lstat(dest.path)
 	exists := err == nil
+	hidden := strings.HasPrefix(filepath.Base(dest.path), ".")
 	switch {
 	case err != nil && !errors.Is(err, fs.ErrNotExist):
 		return dest, err
 	case exists && (isDir || !st.Mode().IsRegular()):
 		return dest, fmt.Errorf("%w: %q already exists", ErrRejected, dest.path)
+	case hidden && r.opts.Accept && !named:
+		// It could be the settings of a program, such as a shell's.
+		return dest, fmt.Errorf("%w: %q would be hidden; name it with -o", ErrRejected, dest.path)
 	case exists && r.opts.Accept && !named:
 		return dest, fmt.Errorf("%w: %q already exists; name it with -o to replace it", ErrRejected, dest.path)
 	}
@@ -171,14 +176,25 @@ func (r *receiver) permit(ctx context.Context, name, what string, size uint64, i
 // resolve combines the peer's name with the output option. named tells whether
 // the user, rather than the peer, chose the final path.
 func (r *receiver) resolve(name string, isDir bool) (dest destination, named bool, err error) {
-	out := r.opts.Output
-	if out != "" {
-		st, err := os.Stat(out)
-		if err != nil || !st.IsDir() {
-			if !isDir && strings.HasSuffix(out, "/") {
-				return dest, false, fmt.Errorf("%q is not a directory", out)
+	dir := r.opts.Output
+	if dir != "" {
+		st, err := os.Stat(dir)
+		named = err != nil || !st.IsDir()
+		var last string
+		if named {
+			if !isDir && strings.HasSuffix(dir, "/") {
+				return dest, false, fmt.Errorf("%q is not a directory", dir)
 			}
-			return destination{path: filepath.Clean(out)}, true, nil
+			dir, last = filepath.Split(strings.TrimRight(dir, "/"))
+		}
+		// As in OpenPath, link/.. isn't what it seems to be.
+		real, err := filepath.EvalSymlinks(cmp.Or(dir, "."))
+		if err != nil {
+			return dest, false, fmt.Errorf("%w: there is no directory %q", ErrRejected, dir)
+		}
+		dir = real
+		if named {
+			return destination{path: filepath.Join(dir, last)}, true, nil
 		}
 	}
 
@@ -189,7 +205,7 @@ func (r *receiver) resolve(name string, isDir bool) (dest destination, named boo
 		safe.Line(base) != base || strings.Contains(base, "\t") {
 		return dest, false, fmt.Errorf("%w: the sender's name for it, %.*q, is not usable; choose one with -o", ErrRejected, maxName, name)
 	}
-	return destination{path: filepath.Join(out, base)}, false, nil
+	return destination{path: filepath.Join(dir, base)}, false, nil
 }
 
 // connect accepts the offer and connects to the peer.
@@ -236,7 +252,14 @@ func confirm(pipe *transit.RecordPipe, hasher hash.Hash) error {
 	return nil
 }
 
-func (r *receiver) toStdout(ctx context.Context, size int64) (err error) {
+func (r *receiver) toStdout(ctx context.Context, what string, size int64) (err error) {
+	if r.opts.Accept {
+		r.status("Receiving %s.", what)
+	} else if ok, err := r.opts.Confirm(ctx, fmt.Sprintf("Receive %s?", what), true); err != nil {
+		return err
+	} else if !ok {
+		return ErrRejected
+	}
 	pipe, err := r.connect(ctx, nil)
 	if err != nil {
 		return err
@@ -254,10 +277,10 @@ func (r *receiver) file(ctx context.Context, off *fileOffer) (err error) {
 	if off.Filesize < 0 {
 		return errors.New("the other side offers a file of negative size")
 	}
-	if r.opts.Stdout != nil {
-		return r.toStdout(ctx, off.Filesize)
-	}
 	what := fmt.Sprintf("file %.*q (%s)", maxName, off.Filename, FormatBytes(off.Filesize))
+	if r.opts.Stdout != nil {
+		return r.toStdout(ctx, what, off.Filesize)
+	}
 	dest, err := r.permit(ctx, off.Filename, what, uint64(off.Filesize), false)
 	if err != nil {
 		return err
@@ -285,11 +308,18 @@ func (r *receiver) file(ctx context.Context, off *fileOffer) (err error) {
 	defer closeOnCancel(ctx, pipe, &err)()
 
 	if res != nil {
-		var reply resumeReply
-		if err := receiveRecord(pipe, &reply); err != nil {
+		var check resumeCheck
+		if err := receiveRecord(pipe, &check); err != nil {
 			return err
 		}
-		if reply.Resume {
+		match := check.SHA256 == hex.EncodeToString(part.hasher.Sum(nil))
+		if err := sendRecord(pipe, resumeReply{Resume: match}); err != nil {
+			return err
+		}
+		if match {
+			if dest.replace {
+				_ = part.f.Chmod(privateMode)
+			}
 			r.status("Resuming at %s of %s.", FormatBytes(part.size), FormatBytes(off.Filesize))
 		} else {
 			// Keep it. It may belong to another file.
@@ -313,14 +343,14 @@ func (r *receiver) file(ctx context.Context, off *fileOffer) (err error) {
 }
 
 // openPart opens the file to receive into. When resuming, that is the partial
-// file from last time, and the result asks the sender to skip that part.
+// file from last time, and the result tells the sender about it.
 func (r *receiver) openPart(ctx context.Context, dest destination, off *fileOffer) (*partFile, *resume, error) {
 	if r.opts.Resume && !off.Resumable {
 		r.status("The sender can't resume transfers. Starting over.")
 	} else if r.opts.Resume {
-		p, err := resumePart(ctx, dest, off.Filesize)
+		p, err := resumePart(ctx, dest.path, off.Filesize)
 		if err == nil {
-			return p, &resume{Offset: p.size, SHA256: hex.EncodeToString(p.hasher.Sum(nil))}, nil
+			return p, &resume{Offset: p.size}, nil
 		}
 		if ctx.Err() != nil {
 			return nil, nil, ctx.Err()
@@ -340,11 +370,11 @@ func (r *receiver) directory(ctx context.Context, off *directoryOffer) (err erro
 	if !strings.HasPrefix(off.Mode, "zipfile") || off.Zipsize < 0 || off.Numbytes < 0 || off.Numfiles < 0 {
 		return fmt.Errorf("the other side offers a directory in a form this version doesn't know (%.50q)", off.Mode)
 	}
-	if r.opts.Stdout != nil {
-		return r.toStdout(ctx, off.Zipsize)
-	}
 	what := fmt.Sprintf("directory %.*q (%d files, %s, %s packed)", maxName,
 		off.Dirname, off.Numfiles, FormatBytes(off.Numbytes), FormatBytes(off.Zipsize))
+	if r.opts.Stdout != nil {
+		return r.toStdout(ctx, what, off.Zipsize)
+	}
 	dest, err := r.permit(ctx, off.Dirname, what, uint64(off.Numbytes)+uint64(off.Zipsize), true)
 	if err != nil {
 		return err
@@ -368,7 +398,13 @@ func (r *receiver) directory(ctx context.Context, off *directoryOffer) (err erro
 		return err
 	}
 	r.status("Unpacking...")
-	unpacked := hiddenPath(dir)
+	// Until everything has its final permissions, nobody else may look inside.
+	private := hiddenPath(dir)
+	if err := os.Mkdir(private, 0o700); err != nil {
+		return err
+	}
+	defer os.Remove(private) // unless something is left in it
+	unpacked := filepath.Join(private, filepath.Base(dest.path))
 	if err := unpackDirectory(ctx, tmp, off.Zipsize, unpacked, off.Numbytes, off.Numfiles); err != nil {
 		return err
 	}

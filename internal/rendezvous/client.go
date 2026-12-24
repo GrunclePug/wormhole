@@ -35,9 +35,11 @@ const (
 	// until the server gives up on us.
 	writeChunk = 32 << 10
 
-	connectTimeout = 30 * time.Second // including the server's welcome
-	closeTimeout   = 2 * time.Second
+	closeTimeout = 2 * time.Second
 )
+
+// serverTimeout is for connecting, and for each answer that should come at once.
+var serverTimeout = 30 * time.Second // a variable for the tests
 
 // client speaks the mailbox protocol over one WebSocket connection. The read
 // loop records what the server says; callers wait for the state they need.
@@ -58,6 +60,8 @@ type client struct {
 	err       error                  // why the connection is unusable
 	pending   map[string]peerMessage // by phase; the first message of a phase wins
 	pendingN  int                    // bytes in pending
+	sent      string                 // the phase of our last message
+	stored    string                 // the last of ours that the server has
 }
 
 func randomHex(n int) string {
@@ -84,9 +88,9 @@ func newClient(relayURL, appID string) *client {
 
 // connect dials the server, waits for its welcome and binds our side.
 func (c *client) connect(ctx context.Context) error {
-	waitCtx, stop := context.WithTimeout(ctx, connectTimeout)
+	dialCtx, stop := context.WithTimeout(ctx, serverTimeout)
 	defer stop()
-	conn, _, err := websocket.Dial(waitCtx, c.relayURL, nil)
+	conn, _, err := websocket.Dial(dialCtx, c.relayURL, nil)
 	if err != nil {
 		return fmt.Errorf("connecting to relay %s: %w", c.relayURL, err)
 	}
@@ -99,11 +103,8 @@ func (c *client) connect(ctx context.Context) error {
 	c.cancel = cancel
 	go c.readLoop(runCtx)
 
-	if err := c.await(waitCtx, func() bool { return c.welcomed }); err != nil {
+	if err := c.awaitReply(ctx, func() bool { return c.welcomed }); err != nil {
 		c.abort()
-		if waitCtx.Err() != nil && ctx.Err() == nil {
-			return errors.New("the relay did not send a welcome message")
-		}
 		return err
 	}
 	if err := c.send(ctx, bindMsg{Type: "bind", AppID: c.appID, Side: c.side}); err != nil {
@@ -157,6 +158,17 @@ func (c *client) await(ctx context.Context, ready func() bool) error {
 			return ctx.Err()
 		}
 	}
+}
+
+// awaitReply is await for something that the server should answer at once.
+func (c *client) awaitReply(ctx context.Context, ready func() bool) error {
+	waitCtx, stop := context.WithTimeout(ctx, serverTimeout)
+	defer stop()
+	err := c.await(waitCtx, ready)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		return errors.New("the relay does not answer")
+	}
+	return err
 }
 
 func (c *client) readLoop(ctx context.Context) {
@@ -230,6 +242,7 @@ func (c *client) handle(msg serverMsg) {
 	case "message":
 		// The server echoes our own messages back.
 		if msg.Side == c.side {
+			c.stored = msg.Phase
 			return
 		}
 		if _, dup := c.pending[msg.Phase]; dup || len(msg.Side) > maxID || len(msg.Phase) > maxID {
@@ -257,7 +270,7 @@ func (c *client) allocate(ctx context.Context) (string, error) {
 		return "", err
 	}
 	var nameplate string
-	err := c.await(ctx, func() bool {
+	err := c.awaitReply(ctx, func() bool {
 		nameplate = c.nameplate
 		return nameplate != ""
 	})
@@ -277,7 +290,7 @@ func (c *client) claim(ctx context.Context, nameplate string) (string, error) {
 		return "", err
 	}
 	var mailbox string
-	err := c.await(ctx, func() bool {
+	err := c.awaitReply(ctx, func() bool {
 		mailbox = c.mailbox
 		return mailbox != ""
 	})
@@ -293,7 +306,15 @@ func (c *client) open(ctx context.Context, mailbox string) error {
 }
 
 func (c *client) add(ctx context.Context, phase string, body []byte) error {
+	c.mu.Lock()
+	c.sent = phase
+	c.mu.Unlock()
 	return c.send(ctx, addMsg{Type: "add", Phase: phase, Body: hex.EncodeToString(body), ID: randomHex(4)})
+}
+
+// flush waits until the server has our last message, and so all of them.
+func (c *client) flush(ctx context.Context) error {
+	return c.await(ctx, func() bool { return c.stored == c.sent })
 }
 
 // receive takes the peer's message for a phase, waiting for it if need be.

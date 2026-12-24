@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/grunclepug/rig/flexflag"
+	"github.com/grunclepug/rig/teststub"
 	"github.com/grunclepug/wormhole/internal/menu"
 )
 
@@ -43,6 +44,28 @@ func TestMenuMatchesCommands(t *testing.T) {
 		}
 	}
 	walk(menuTree())
+}
+
+// TestMenuHidesArguments: other users can see the arguments of a program, and
+// these may include a code.
+func TestMenuHidesArguments(t *testing.T) {
+	t.Setenv("WORMHOLE_TEST_AS_PROGRAM", "1")
+	var out, errs buffer
+	a := &app{in: noInput, out: &out, err: &errs}
+	// The first command shows its own arguments, and the environment it leaves.
+	env := teststub.New(t)
+	env.Write("ssh", `tr '\0' ' ' < /proc/$PPID/cmdline; echo; env`)
+	env.PrependPATH()
+	if err := a.runSelf(t.Context(), []string{"ssh", "7-secret code"}); err == nil {
+		t.Error("no error for a bad code")
+	}
+	if err := a.runSelf(t.Context(), []string{"ssh", "7-secret-code"}); err != nil {
+		t.Fatal(err, errs.String())
+	}
+	shown, rest, _ := strings.Cut(out.String(), "\n")
+	if shown == "" || strings.Contains(shown, "secret") || strings.Contains(rest, argsVariable) {
+		t.Errorf("the arguments are %q, and then %s", shown, rest)
+	}
 }
 
 func TestMenuNeedsATerminal(t *testing.T) {

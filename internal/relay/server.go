@@ -35,7 +35,7 @@ func Listen(ctx context.Context, mailboxAddr, transitAddr string) (*Server, erro
 		mln.Close()
 		return nil, fmt.Errorf("transit relay: %w", err)
 	}
-	return &Server{mailboxLn: mln, transitLn: tln}, nil
+	return &Server{mailboxLn: limitGuests(mln), transitLn: limitGuests(tln)}, nil
 }
 
 // MailboxURL returns the WebSocket URL clients connect to.

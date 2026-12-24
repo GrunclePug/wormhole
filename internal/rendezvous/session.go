@@ -249,6 +249,10 @@ func (s *Session) SendAppMessage(ctx context.Context, plaintext []byte) error {
 	return s.sendPhase(ctx, key, phase, plaintext)
 }
 
+// Flush waits until the server has everything we sent. Until then, Close could
+// cut it off. ReceiveAppMessage has to keep up with the peer in the meantime.
+func (s *Session) Flush(ctx context.Context) error { return s.client.flush(ctx) }
+
 // ReceiveAppMessage returns the peer's next message, in the order they sent
 // them. It is not safe for concurrent use.
 func (s *Session) ReceiveAppMessage(ctx context.Context) ([]byte, error) {
@@ -262,6 +266,29 @@ func (s *Session) ReceiveAppMessage(ctx context.Context) ([]byte, error) {
 	}
 	s.inbound++
 	return plaintext, nil
+}
+
+// Watch reads the peer's messages while the caller does something else. The
+// context it returns ends with the error that check returns for one of them. If
+// the connection to the server is lost, it just stops. The caller must call
+// stop before using ReceiveAppMessage again.
+func (s *Session) Watch(ctx context.Context, check func(data []byte) error) (watched context.Context, stop func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			data, err := s.ReceiveAppMessage(ctx)
+			if err != nil {
+				return
+			}
+			if err := check(data); err != nil {
+				cancel(err)
+				return
+			}
+		}
+	}()
+	return ctx, func() { cancel(nil); <-done }
 }
 
 // Close ends the session. It works after ctx is cancelled, returns within a

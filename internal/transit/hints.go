@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -16,30 +15,37 @@ const (
 	typeDirect = "direct-tcp-v1"
 	typeRelay  = "relay-v1"
 
-	// maxHints bounds how many of the peer's hints we act on.
+	// maxHints bounds how many of the peer's hints we act on, and maxHint how
+	// long one may be.
 	maxHints = 64
+	maxHint  = 8 << 10
 )
 
 type ability struct {
 	Type string `json:"type"`
 }
 
-// hint says where a client can be reached: either a direct TCP address, or a
-// relay, which has addresses of its own in Hints.
-type hint struct {
+// address is where to reach a client or a relay.
+type address struct {
 	Type     string  `json:"type"`
 	Hostname string  `json:"hostname,omitempty"`
 	Port     int     `json:"port,omitempty"`
 	Priority float64 `json:"priority,omitempty"`
-	Hints    []hint  `json:"hints,omitempty"`
 }
 
-func (h hint) addr() string {
-	return net.JoinHostPort(h.Hostname, strconv.Itoa(h.Port))
+// hint says where a client can be reached: either at a direct TCP address, or
+// through a relay, which has addresses of its own in Hints.
+type hint struct {
+	address
+	Hints []address `json:"hints,omitempty"`
 }
 
-func (h hint) usable() bool {
-	return h.Type == typeDirect && h.Hostname != "" && h.Port > 0 && h.Port < 1<<16
+func (a address) addr() string {
+	return net.JoinHostPort(a.Hostname, strconv.Itoa(a.Port))
+}
+
+func (a address) usable() bool {
+	return a.Type == typeDirect && a.Hostname != "" && a.Port > 0 && a.Port < 1<<16
 }
 
 // Hints is the message in which each side tells the other how to reach it.
@@ -49,9 +55,14 @@ type Hints struct {
 	Hints     []json.RawMessage `json:"hints-v1"`
 }
 
-// Trim returns a copy of h to keep, which has no more hints than we act on.
-func (h Hints) Trim() Hints {
-	return Hints{Hints: slices.Clone(h.Hints[:min(len(h.Hints), maxHints)])}
+// Trim returns a copy of h to keep, with only those hints that we act on.
+func (h Hints) Trim() (trimmed Hints) {
+	for _, raw := range h.Hints {
+		if len(raw) <= maxHint && len(trimmed.Hints) < maxHints {
+			trimmed.Hints = append(trimmed.Hints, raw)
+		}
+	}
+	return trimmed
 }
 
 // CheckRelay reports what is wrong with a relay address, if anything.
@@ -61,16 +72,16 @@ func CheckRelay(relay string) error {
 }
 
 // parseRelay parses a relay address such as "tcp:host:port" or "host:port".
-func parseRelay(relay string) (hint, error) {
+func parseRelay(relay string) (address, error) {
 	host, portStr, err := net.SplitHostPort(strings.TrimPrefix(relay, "tcp:"))
 	if err != nil {
-		return hint{}, fmt.Errorf("transit relay %q: %w", relay, err)
+		return address{}, fmt.Errorf("transit relay %q: %w", relay, err)
 	}
 	port, err := strconv.ParseUint(portStr, 10, 16)
 	if err != nil || port == 0 || host == "" {
-		return hint{}, fmt.Errorf("transit relay %q: want tcp:<host>:<port>", relay)
+		return address{}, fmt.Errorf("transit relay %q: want tcp:<host>:<port>", relay)
 	}
-	return hint{Type: typeDirect, Hostname: host, Port: int(port)}, nil
+	return address{Type: typeDirect, Hostname: host, Port: int(port)}, nil
 }
 
 // localAddresses returns this machine's IPv4 addresses. Loopback only counts

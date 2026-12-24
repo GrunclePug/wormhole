@@ -33,7 +33,7 @@ machine. It keeps everything in memory and stops with Ctrl+C.`,
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(a.err, "The relay is running. Clients on both sides need these options:\n\n    --relay-url %s --transit-helper %s\n\n",
+			fmt.Fprintf(a.err, "The relay is running. Clients on both sides need these options (chat and clip only the first):\n\n    --relay-url %s --transit-helper %s\n\n",
 				srv.MailboxURL(), srv.TransitAddr())
 			if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
 				fmt.Fprintln(a.err, "Replace the address with one that the clients can reach. Anyone who can may use the relay.")

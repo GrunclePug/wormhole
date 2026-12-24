@@ -105,7 +105,9 @@ func (s *screen) status(text string) {
 }
 
 // Run chats until either side leaves or ctx ends. The user leaves with the end
-// of the input or, if they are typing it, with /quit or /exit.
+// of the input or, if they are typing it, with /quit or /exit. If Run fails, the
+// caller has to tell the other side, which would otherwise think it has
+// everything.
 func Run(ctx context.Context, sess *rendezvous.Session, opts Options) error {
 	s := newScreen(opts)
 	switch {
@@ -129,19 +131,41 @@ func Run(ctx context.Context, sess *rendezvous.Session, opts Options) error {
 		lines, readErr = readLines(recvCtx, opts.In)
 	}
 
+	// Once we have nothing more to send, left reports that the server has it all.
+	var left chan error
+	finish := func() {
+		lines, readErr = nil, nil
+		left = make(chan error, 1)
+		go func() {
+			err := send(ctx, sess, message{Type: typeLeave})
+			if err == nil {
+				err = sess.Flush(ctx)
+			}
+			left <- err
+		}()
+	}
+
 	for {
 		select {
+		case err := <-left:
+			return err
 		case text := <-received:
 			if err := s.received(text); err != nil {
-				return errors.Join(err, leave(ctx, sess))
+				return err
 			}
 		case err := <-recvErr:
 			if ctx.Err() != nil {
-				leave(ctx, sess)
+				if opts.Interactive || opts.ReceiveOnly {
+					leave(ctx, sess) // the usual way to do so
+				}
 				return ctx.Err()
 			}
 			if err != nil {
 				return err
+			}
+			if left != nil {
+				recvErr = nil
+				continue
 			}
 			if !opts.Interactive && !opts.ReceiveOnly {
 				select {
@@ -156,10 +180,11 @@ func Run(ctx context.Context, sess *rendezvous.Session, opts Options) error {
 		case text := <-lines:
 			cmd := strings.TrimSpace(text)
 			if opts.Interactive && (cmd == "/quit" || cmd == "/exit") {
-				return leave(ctx, sess)
+				finish()
+				continue
 			}
 			if !opts.Interactive && !utf8.ValidString(text) {
-				return errors.Join(errors.New("the input is not valid UTF-8"), leave(ctx, sess))
+				return errors.New("the input is not valid UTF-8")
 			}
 			if cmd == "" && !opts.Silent {
 				continue
@@ -168,10 +193,13 @@ func Run(ctx context.Context, sess *rendezvous.Session, opts Options) error {
 				return err
 			}
 			if err := s.sent(text); err != nil {
-				return errors.Join(err, leave(ctx, sess))
+				return err
 			}
 		case err := <-readErr:
-			return errors.Join(err, leave(ctx, sess))
+			if err != nil {
+				return err
+			}
+			finish()
 		}
 	}
 }
@@ -184,11 +212,11 @@ func send(ctx context.Context, sess *rendezvous.Session, m message) error {
 	return sess.SendAppMessage(ctx, data)
 }
 
-// leave tells the peer that we are going, even if that is because ctx ended.
-func leave(ctx context.Context, sess *rendezvous.Session) error {
+// leave tells the peer that we are going, though ctx has ended.
+func leave(ctx context.Context, sess *rendezvous.Session) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
-	return send(ctx, sess, message{Type: typeLeave})
+	_ = send(ctx, sess, message{Type: typeLeave})
 }
 
 // receive passes on the peer's messages. It returns nil when the peer leaves.

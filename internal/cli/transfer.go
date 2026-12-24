@@ -37,6 +37,8 @@ side can be this program or any other Magic Wormhole client.`,
 			switch {
 			case len(args) > 1:
 				return usagef("unexpected argument %q", args[1])
+			case len(args) == 1 && args[0] == "":
+				return usagef("the name of the file to send is empty")
 			case len(args) == 1 && text != "":
 				return usagef("give either --text or a file, not both")
 			case len(args) == 0 && text == "":
@@ -191,7 +193,7 @@ or asks for it.`,
 		var output string
 		var accept, resume, quiet bool
 		f.string(&output, "", "path", "where to store it: a new name, or a directory", "o", "output-file")
-		f.bool(&accept, "accept without asking; never replaces a file unless -o names it", "y", "accept-file")
+		f.bool(&accept, "don't ask; existing and hidden names still need -o", "y", "accept-file")
 		f.bool(&resume, "continue an interrupted transfer of the same file", "r", "resume")
 		o.register(f, rendezvous.DefaultAppID)
 		o.registerZero(f)

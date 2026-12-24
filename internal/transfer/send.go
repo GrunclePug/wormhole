@@ -46,11 +46,21 @@ func OpenPath(ctx context.Context, path string) (*Source, error) {
 		return nil, err
 	}
 	// The receiver gets the name the user typed, not that of a link's target.
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
+	name := filepath.Base(path)
+	if st.IsDir() {
+		// Package filepath takes link/.. for the directory that the link is in,
+		// but it is the one above the link's target.
+		if path, err = filepath.EvalSymlinks(path); err != nil {
+			return nil, err
+		}
+		if name == "." || name == ".." {
+			abs, err := filepath.Abs(path)
+			if err != nil {
+				return nil, err
+			}
+			name = filepath.Base(abs)
+		}
 	}
-	name := filepath.Base(abs)
 
 	switch {
 	case st.Mode().IsRegular():
@@ -242,7 +252,7 @@ func Send(ctx context.Context, sess *rendezvous.Session, src *Source, opts SendO
 	return nil
 }
 
-// resumeFrom answers a request to resume and returns the offset to send from.
+// resumeFrom settles a request to resume and returns the offset to send from.
 // The part it skips goes through hasher, which must cover the whole file.
 func resumeFrom(ctx context.Context, src *Source, req *resume, hasher hash.Hash, pipe *transit.RecordPipe) (int64, error) {
 	if req == nil {
@@ -251,17 +261,21 @@ func resumeFrom(ctx context.Context, src *Source, req *resume, hasher hash.Hash,
 	if src.offer.File == nil || !src.offer.File.Resumable {
 		return 0, errors.New("the other side asked to resume something that can't be")
 	}
-	match := false
+	var check resumeCheck
 	if req.Offset > 0 && req.Offset <= src.size {
 		if _, err := io.CopyN(hasher, ctxReader{ctx, src.file}, req.Offset); err != nil {
 			return 0, fmt.Errorf("reading the source: %w", err)
 		}
-		match = req.SHA256 == hex.EncodeToString(hasher.Sum(nil))
+		check.SHA256 = hex.EncodeToString(hasher.Sum(nil))
 	}
-	if err := sendRecord(pipe, resumeReply{Resume: match}); err != nil {
+	if err := sendRecord(pipe, check); err != nil {
 		return 0, err
 	}
-	if match {
+	var reply resumeReply
+	if err := receiveRecord(pipe, &reply); err != nil {
+		return 0, err
+	}
+	if reply.Resume && check.SHA256 != "" {
 		return req.Offset, nil
 	}
 	hasher.Reset()

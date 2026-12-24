@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http/httptest"
+	"net/netip"
+	"os"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -118,17 +121,52 @@ func TestClosedMailboxLetsGo(t *testing.T) {
 	s.check(t)
 }
 
+// TestOnlyTheLargestMailboxGoes: a newcomer with a large message used to push
+// out everyone else, and so did one whose own mailbox had just gone.
+func TestOnlyTheLargestMailboxGoes(t *testing.T) {
+	s := newMailboxServer()
+	s.limits.stored, s.limits.mailbox = 20_000, 15_000
+	var others []*member
+	for i := range 3 {
+		m := join(t, s, "a", fmt.Sprint(i))
+		if err := m.add("x", 6000); err != nil {
+			t.Fatal(err)
+		}
+		others = append(others, m)
+	}
+	newcomer := join(t, s, "a", "9")
+	if err := newcomer.add("x", 7500); !errors.Is(err, errFull) {
+		t.Errorf("a large message: %v", err)
+	}
+	for i, m := range others {
+		if m.gone {
+			t.Errorf("mailbox %d went", i)
+		}
+	}
+	if err := newcomer.add("x", 3000); err != nil || newcomer.gone {
+		t.Errorf("a small message: %v", err)
+	}
+	s.check(t)
+}
+
 func TestNumberOfMailboxesIsLimited(t *testing.T) {
 	s := newMailboxServer()
-	s.limits.mailboxes = 1
+	s.limits.mailboxes = 2
 	join(t, s, "a", "1")
 	join(t, s, "b", "1")
-	c := &client{app: "app", side: "c"}
-	if _, err := s.handle(c, request{Type: "claim", Nameplate: "2"}); !errors.Is(err, errFull) {
+	gone := join(t, s, "a", "2")
+	c := newMember(t, s, "c")
+	if _, err := s.handle(c.client, request{Type: "claim", Nameplate: "3"}); !errors.Is(err, errFull) {
 		t.Errorf("got %v", err)
 	}
-	if len(s.nameplates) != 1 {
+	if len(s.nameplates) != 2 {
 		t.Errorf("%d nameplates", len(s.nameplates))
+	}
+	// Mailboxes that nobody uses don't keep others out.
+	s.disconnect(gone.client)
+	c.must(request{Type: "claim", Nameplate: "3"})
+	if s.nameplates[key{"app", "1"}] == nil || s.nameplates[key{"app", "2"}] != nil || len(s.mailboxes) != 2 {
+		t.Errorf("left: %v", s.nameplates)
 	}
 }
 
@@ -194,32 +232,21 @@ func TestNameplatesWithManyTaken(t *testing.T) {
 // large message must not add up.
 func TestUnfinishedMessages(t *testing.T) {
 	s := newMailboxServer()
-	s.limits.clients, s.limits.reading = 3, 1<<20
+	s.limits.reading = 1 << 20
 	srv := httptest.NewServer(s)
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	dial := func() (*websocket.Conn, error) {
+	dropped := make(chan error, 3)
+	for range cap(dropped) {
 		c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
-		if err == nil {
-			t.Cleanup(func() { c.CloseNow() })
-			_, _, err = c.Read(ctx) // the welcome
-		}
-		return c, err
-	}
-	var conns []*websocket.Conn
-	for range 3 {
-		c, err := dial()
 		if err != nil {
 			t.Fatal(err)
 		}
-		conns = append(conns, c)
-	}
-	if _, err := dial(); err == nil {
-		t.Error("the fourth client got in")
-	}
-	dropped := make(chan error, len(conns))
-	for _, c := range conns {
+		defer c.CloseNow()
+		if _, _, err := c.Read(ctx); err != nil { // the welcome
+			t.Fatal(err)
+		}
 		w, err := c.Writer(ctx, websocket.MessageText)
 		if err != nil {
 			t.Fatal(err)
@@ -231,8 +258,49 @@ func TestUnfinishedMessages(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Error("nobody was dropped")
 	}
-	if n := s.reading.Load(); n > s.limits.reading {
+	if n := s.unfinished(); n > s.limits.reading {
 		t.Errorf("%d bytes held", n)
+	}
+}
+
+func (s *mailboxServer) unfinished() int64 {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	return s.readSum
+}
+
+// TestLargestRequestGoes: whoever came last used to be dropped, even with a small
+// request.
+func TestLargestRequestGoes(t *testing.T) {
+	s := newMailboxServer()
+	s.limits.reading = 100
+	gone := make(map[string]bool)
+	member := func(name string) *client { return &client{cancel: func() { gone[name] = true }} }
+	a, b, honest := member("a"), member("b"), member("honest")
+	for i, step := range []struct {
+		c    *client
+		n    int64
+		ok   bool
+		sum  int64
+		gone string
+	}{
+		{a, 40, true, 40, ""},
+		{b, 50, true, 90, ""},
+		{honest, 20, true, 60, "b"},
+		{honest, 10, true, 70, ""},
+		{a, 40, false, 110, ""}, // it is the largest itself
+	} {
+		clear(gone)
+		ok := s.countReading(step.c, step.n)
+		if ok != step.ok || s.readSum != step.sum || len(gone) > 1 || step.gone != "" && !gone[step.gone] || step.gone == "" && len(gone) > 0 {
+			t.Errorf("step %d: %v, %d bytes, gone %v", i, ok, s.readSum, gone)
+		}
+	}
+	for _, c := range []*client{a, b, honest} {
+		s.doneReading(c)
+	}
+	if s.readSum != 0 || len(s.reading) != 0 {
+		t.Errorf("%d bytes left over", s.readSum)
 	}
 }
 
@@ -261,16 +329,132 @@ func TestDeafClient(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond) // for the reply to get in line
 	}
-	if n := s.reading.Load(); n < size-freeFrame {
+	if n := s.unfinished(); n < size-freeFrame {
 		t.Errorf("%d bytes count", n)
 	}
 	c.CloseNow()
-	for s.clients.Load() > 0 && ctx.Err() == nil {
+	for s.unfinished() != 0 {
+		if ctx.Err() != nil {
+			t.Fatal("it still counts after the client left")
+		}
 		time.Sleep(time.Millisecond)
 	}
-	if n := s.reading.Load(); n != 0 {
-		t.Errorf("%d bytes still count after the client left", n)
+}
+
+func TestOrigin(t *testing.T) {
+	for in, want := range map[string]string{
+		"192.0.2.5":        "192.0.2.5/32",
+		"::ffff:192.0.2.5": "192.0.2.5/32",
+		"2001:db8::1:2":    "2001:db8::/64",
+		"::1":              "::1/128",
+	} {
+		if got := origin(&net.TCPAddr{IP: net.ParseIP(in), Port: 1}); got.String() != want {
+			t.Errorf("%s: %s", in, got)
+		}
 	}
+	zoned := origin(&net.TCPAddr{IP: net.ParseIP("fe80::1"), Zone: "eth0"})
+	if zoned.String() != "fe80::/64" {
+		t.Errorf("with a zone: %s", zoned)
+	}
+}
+
+// TestGuests: one client used to be able to take every place.
+func TestGuests(t *testing.T) {
+	l := limitGuests(nil)
+	l.max, l.maxEach = 5, 2
+	a, b, local := netip.MustParsePrefix("192.0.2.1/32"), netip.MustParsePrefix("192.0.2.2/32"), netip.MustParsePrefix("127.0.0.1/32")
+	for i, step := range []struct {
+		from netip.Prefix
+		ok   bool
+	}{{a, true}, {a, true}, {a, false}, {b, true}, {local, true}, {local, true}, {b, false}, {local, false}} {
+		if ok := l.enter(step.from); ok != step.ok {
+			t.Errorf("step %d: %v", i, ok)
+		}
+	}
+	l.leave(a)
+	if !l.enter(b) {
+		t.Error("nobody can take the place of a client that left")
+	}
+	for _, p := range []netip.Prefix{a, b, b, local, local} {
+		l.leave(p)
+	}
+	if l.all != 0 || len(l.each) != 0 {
+		t.Errorf("%d left, %v", l.all, l.each)
+	}
+}
+
+// TestGuestsLeave counts real connections to both halves of the relay, however
+// they end.
+func TestGuestsLeave(t *testing.T) {
+	srv, err := Listen(t.Context(), "127.0.0.1:0", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailbox, transit := srv.mailboxLn.(*guestListener), srv.transitLn.(*guestListener)
+	mailbox.max, transit.max = 2, 2
+	go srv.Serve(t.Context())
+	for range 10 {
+		for _, open := range []func() io.Closer{
+			func() io.Closer {
+				c, _, err := websocket.Dial(t.Context(), srv.MailboxURL(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return closer(c.CloseNow)
+			},
+			func() io.Closer {
+				var both [2]net.Conn
+				for i := range both {
+					c, err := net.Dial("tcp", transit.Addr().String())
+					if err != nil {
+						t.Fatal(err)
+					}
+					fmt.Fprintf(c, "please relay %064d for side %016d\n", 0, i)
+					both[i] = c
+				}
+				for _, c := range both {
+					c.SetReadDeadline(time.Now().Add(5 * time.Second))
+					if line, err := readLine(c); line != "ok" {
+						t.Fatalf("%q, %v", line, err)
+					}
+				}
+				return closer(func() error { return errors.Join(both[0].Close(), both[1].Close()) })
+			},
+		} {
+			open().Close()
+			for _, l := range []*guestListener{mailbox, transit} {
+				for deadline := time.Now().Add(5 * time.Second); l.count() > 0; time.Sleep(time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatalf("%d connections still count", l.count())
+					}
+				}
+			}
+		}
+	}
+	// Those that don't fit are turned away.
+	var conns []net.Conn
+	for range 3 {
+		c, err := net.Dial("tcp", transit.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		conns = append(conns, c)
+	}
+	conns[2].SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conns[2].Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("the third connection got in: %v", err)
+	}
+}
+
+type closer func() error
+
+func (c closer) Close() error { return c() }
+
+func (l *guestListener) count() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.all
 }
 
 // flakyListener fails once, as Accept does when there are no file descriptors.

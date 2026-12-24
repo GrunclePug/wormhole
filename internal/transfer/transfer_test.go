@@ -273,6 +273,43 @@ func TestExistingFiles(t *testing.T) {
 			}
 		})
 	}
+	t.Run("hidden names", func(t *testing.T) {
+		dir := t.TempDir()
+		sender := func() func(context.Context, *rendezvous.Session) error { return fileOf(t, ".profile", []byte("new")) }
+		if _, err := exchange(t, sender(), receiveOptions(dir)); !errors.Is(err, ErrRejected) || list(t, dir) != "" {
+			t.Errorf("accepted without asking: %v", err)
+		}
+		opts := receiveOptions(dir)
+		opts.Accept, opts.Confirm = false, yes
+		if _, err := exchange(t, sender(), opts); err != nil {
+			t.Error(err)
+		}
+		if _, err := exchange(t, sender(), receiveOptions(filepath.Join(dir, ".own"))); err != nil {
+			t.Error(err)
+		}
+		if got := list(t, dir); got != ".own .profile" {
+			t.Error(got)
+		}
+	})
+	t.Run("a path through a link", func(t *testing.T) {
+		// link/../f is a/f, not f.
+		dir := t.TempDir()
+		write(t, filepath.Join(dir, "a/b/x"), "")
+		write(t, filepath.Join(dir, "f"), "unrelated")
+		write(t, filepath.Join(dir, "a/f"), "old")
+		if err := os.Symlink("a/b", filepath.Join(dir, "link")); err != nil {
+			t.Fatal(err)
+		}
+		for _, output := range []string{"/link/../f", "/link/.."} {
+			opts := receiveOptions(dir + output)
+			opts.Accept, opts.Confirm = false, yes
+			if _, err := exchange(t, fileOf(t, "f", []byte("new"+output)), opts); err != nil {
+				t.Error(err)
+			}
+			check(t, filepath.Join(dir, "a/f"), "new"+output)
+			check(t, filepath.Join(dir, "f"), "unrelated")
+		}
+	})
 	t.Run("a link is not followed", func(t *testing.T) {
 		dir := t.TempDir()
 		write(t, filepath.Join(dir, "target"), "old")
@@ -314,6 +351,13 @@ func TestAsksFirst(t *testing.T) {
 	exchange(t, fileOf(t, "f\u202egpj.exe", []byte("x")), opts)
 	if !strings.Contains(asked, `f\u202egpj.exe`) {
 		t.Fatalf("question = %q", asked)
+	}
+	// Whoever writes to a pipe has no idea of the size otherwise.
+	var out bytes.Buffer
+	opts.Output, opts.Stdout = "", &out
+	_, recvErr = exchange(t, fileOf(t, "f", []byte("x")), opts)
+	if !errors.Is(recvErr, ErrRejected) || out.Len() > 0 || asked != `Receive file "f" (1 B)?` {
+		t.Fatalf("to stdout: asked %q; %v, wrote %q", asked, recvErr, out.String())
 	}
 }
 
@@ -429,6 +473,10 @@ func TestTargetAppears(t *testing.T) {
 		_, where, _ := strings.Cut(recvErr.Error(), "what arrived is in \"")
 		where, _, _ = strings.Cut(where, "\"")
 		if name == "directory" {
+			// Its permissions come last, so until then nobody may look inside.
+			if st, err := os.Stat(filepath.Dir(where)); err != nil || st.Mode().Perm() != 0o700 {
+				t.Errorf("unpacked in a directory with mode %v, %v", st.Mode(), err)
+			}
 			where = filepath.Join(where, "f")
 		}
 		check(t, where, "new")
@@ -462,7 +510,7 @@ func TestReplacingKeepsPermissions(t *testing.T) {
 			opts.Resume = resume
 			var during os.FileMode
 			opts.Status = writerFunc(func(p []byte) (int, error) {
-				if strings.HasPrefix(string(p), "Receiving from") {
+				if strings.HasPrefix(string(p), "Receiving from") || strings.HasPrefix(string(p), "Resuming at") {
 					during = mode(partialPath(path))
 				}
 				return len(p), nil
@@ -497,7 +545,7 @@ func TestPeerGivesUpWhileConnecting(t *testing.T) {
 		us, peer := newSessions(t, ctx)
 		time.AfterFunc(300*time.Millisecond, func() { Refuse(ctx, peer, "cancelled") })
 		err := run(ctx, us, peer)
-		if reason := gaveUp(""); !errors.As(err, &reason) || reason != "cancelled" {
+		if err == nil || !strings.Contains(err.Error(), `gave up: "cancelled"`) {
 			t.Errorf("%s: %v", side, err)
 		}
 	}

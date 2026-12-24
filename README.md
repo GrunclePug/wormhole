@@ -77,7 +77,7 @@ There is no configuration file. Options can stand before or after other argument
 | | `-0`, `--zeromode` | off | Use the public code `0-`, which protects nothing (not for `tunnel` and `ssh`) |
 | | `--verify` | off | Show a verification string and ask whether the other side has the same one (`send`, `receive`, `chat`, `listen`) |
 | | `--relay-url` | `wss://relay.magic-wormhole.io/v1` | Mailbox server, the same on both sides |
-| | `--transit-helper` | `tcp:transit.magic-wormhole.io:4001` | Transit relay for when there is no direct route |
+| | `--transit-helper` | `tcp:transit.magic-wormhole.io:4001` | Transit relay for when there is no direct route (`send`, `receive`, `tunnel`, `ssh`) |
 | | `--appid` | depends on the command | Application ID, the same on both sides |
 | | `-s`, `--silent` | off | Print only what matters to a script |
 | | `-q`, `--hide-progress` | off | Show no progress bar (`send`, `receive`) |
@@ -100,7 +100,7 @@ There is no configuration file. Options can stand before or after other argument
 
 ## Receiving Files
 
-`receive` asks before it stores anything. The sender only suggests a name: it always ends up in the current directory, or the one given with `-o`, and never replaces a file unless you agree or name that file with `-o` yourself. With `-y`, it doesn't ask, and refuses if the name is taken.
+`receive` asks before it stores anything, or with `-`, writes it to standard output. The sender only suggests a name: it always ends up in the current directory, or the one given with `-o`, and never replaces a file unless you agree or name that file with `-o` yourself. With `-y`, it doesn't ask, and refuses if the name is taken or belongs to a hidden file.
 
 If a transfer of a file breaks off, what arrived stays in `<name>.wormhole-part`. Send the file again and receive it with `--resume` to continue from there. This needs this program on both sides. Directories and what comes from `send -` have to start over.
 
@@ -138,11 +138,11 @@ Then give the clients on both sides its address:
 wormhole send --relay-url ws://relay.example:4000/v1 --transit-helper tcp:relay.example:4001 photo.jpg
 ```
 
-It works with other Magic Wormhole clients too. It keeps everything in memory, has no accounts, and serves everyone who can reach it.
+`chat` and `clip` need only the first option. The relay works with other Magic Wormhole clients too. It keeps everything in memory, has no accounts, and serves everyone who can reach it. Each of its two ports takes 4,096 connections at a time, and 256 from one address.
 
 ## Security
 
-* A code is good for one attempt. Someone who guesses has one chance in 65,536 with the default two words, and a failed guess shows up as an error on both sides. Use `--code-length` for longer codes.
+* A code is good for one attempt. Someone who guesses has one chance in 65,536 with the default two words. A wrong guess uses up the code, so you notice it: the right person can't connect any more. Use `--code-length` for longer codes.
 * If you choose a code yourself with `--code`, make the part after the number hard to guess, and don't use it twice. Anyone who knows it can take the other side's place.
 * `--verify` rules out even a lucky guess: compare the verification strings over another channel.
 * The mailbox server learns your address, the number in the code and when you connect. The other side learns your local addresses, to connect directly.

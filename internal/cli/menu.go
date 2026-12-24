@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -38,6 +39,21 @@ func menuCommand() command {
 	}
 }
 
+// argsVariable is the environment variable in which the menu passes a command
+// line on to the wormhole that it starts. Other users can see the arguments of a
+// program, and these may include a code.
+const argsVariable = "WORMHOLE_MENU_ARGS"
+
+// menuArgs returns the command line from the menu that started us, if one did.
+func menuArgs() (args []string, ok bool) {
+	v, ok := os.LookupEnv(argsVariable)
+	if !ok {
+		return nil, false
+	}
+	os.Unsetenv(argsVariable) // it isn't for the programs that we start
+	return args, json.Unmarshal([]byte(v), &args) == nil
+}
+
 // runSelf runs another wormhole. It gets Ctrl+C and the terminal to itself,
 // so whatever it leaves behind doesn't affect the menu.
 func (a *app) runSelf(ctx context.Context, args []string) error {
@@ -45,7 +61,12 @@ func (a *app) runSelf(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, self, args...)
+	data, err := json.Marshal(args)
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, self)
+	cmd.Env = append(os.Environ(), argsVariable+"="+string(data))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = a.in, a.out, a.err
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 5 * time.Second
