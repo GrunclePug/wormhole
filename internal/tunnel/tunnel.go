@@ -11,7 +11,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
-	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/grunclepug/wormhole/internal/bridge"
@@ -20,14 +20,22 @@ import (
 	"github.com/hashicorp/yamux"
 )
 
-const dialTimeout = 10 * time.Second
+const (
+	dialTimeout = 10 * time.Second
 
-// stallTimeout is how long the peer may leave us waiting to send on a
-// connection it has already finished its own side of.
-var stallTimeout = 2 * time.Minute
+	// maxStreams bounds the connections that the client can have open, and so
+	// the memory and file descriptors they cost the host. More have to wait.
+	// It must be more than the 256 that yamux lets wait, which count too.
+	maxStreams = 512
+)
 
-// ErrPeerLeft means the other side ended the tunnel.
-var ErrPeerLeft = errors.New("the other side closed the tunnel")
+var (
+	// ErrPeerLeft means the other side ended the tunnel.
+	ErrPeerLeft = errors.New("the other side closed the tunnel")
+
+	errLost     = errors.New("the connection to the other side was lost")
+	errBrokeOff = errors.New("the connection broke off: the other side lost it or could not reach its port")
+)
 
 // Address completes the address of a port. Without a host, that is this
 // machine only, never all of its interfaces.
@@ -57,6 +65,7 @@ func IsLoopback(addr net.Addr) bool {
 // Tunnel is an open connection to the other side.
 type Tunnel struct {
 	mux    *yamux.Session
+	line   *line
 	ctx    context.Context // done once the connection is gone
 	cancel context.CancelFunc
 	conns  sync.WaitGroup
@@ -82,7 +91,7 @@ func connect(ctx context.Context, sess *rendezvous.Session, role transit.Role, o
 	if err != nil {
 		return nil, err
 	}
-	tr, err := transit.New(role, key, sess.Side(), opts)
+	tr, err := transit.New(role, key, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -110,17 +119,16 @@ func connect(ctx context.Context, sess *rendezvous.Session, role transit.Role, o
 
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
-	// A busy slow line can hold up a keepalive for a while.
-	cfg.ConnectionWriteTimeout = 30 * time.Second
-	// This would cut off replies that take longer than it after a client has
-	// finished its request. See stream for what we do instead.
-	cfg.StreamCloseTimeout = 0
-	mux, err := start(pipe, cfg)
+	// A keepalive has to queue behind the data of every connection, which can
+	// take minutes on a slow line.
+	cfg.ConnectionWriteTimeout = 3 * time.Minute
+	l := &line{ReadWriteCloser: pipe}
+	mux, err := start(l, cfg)
 	if err != nil {
 		pipe.Close()
 		return nil, err
 	}
-	t := &Tunnel{mux: mux}
+	t := &Tunnel{mux: mux, line: l}
 	t.ctx, t.cancel = context.WithCancel(context.Background())
 	go func() {
 		<-mux.CloseChan()
@@ -136,28 +144,60 @@ func (t *Tunnel) Close() {
 	t.conns.Wait()
 }
 
-// ended explains why the tunnel stopped working.
-func ended(ctx context.Context) error {
+// line remembers why reading from the connection failed.
+type line struct {
+	io.ReadWriteCloser
+	err error
+}
+
+func (l *line) Read(p []byte) (int, error) {
+	n, err := l.ReadWriteCloser.Read(p)
+	if l.err == nil {
+		l.err = err
+	}
+	return n, err
+}
+
+// ended closes the tunnel, which has stopped working, and explains why it did.
+func (t *Tunnel) ended(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return ErrPeerLeft
+	_ = t.mux.Close() // also waits for the last use of line
+	switch err := t.line.err; {
+	case err == io.EOF:
+		return ErrPeerLeft
+	case err == nil, errors.Is(err, net.ErrClosed): // yamux gave up first
+		return errLost
+	default:
+		return fmt.Errorf("%w: %w", errLost, err)
+	}
+}
+
+// closeOnCancel ends the tunnel, and whatever waits for it, when ctx ends.
+func (t *Tunnel) closeOnCancel(ctx context.Context) (stop func() bool) {
+	return context.AfterFunc(ctx, func() { _ = t.mux.Close() })
 }
 
 // Forward connects whatever the client opens to target, until ctx ends or the
 // client leaves. The client can reach nothing but target.
 func (t *Tunnel) Forward(ctx context.Context, target string, status io.Writer) error {
 	defer t.Close()
+	defer t.closeOnCancel(ctx)()
 	for {
-		s, err := t.mux.AcceptStreamWithContext(ctx)
+		// This includes streams that we have closed but the client hasn't.
+		for t.mux.NumStreams() >= maxStreams && t.ctx.Err() == nil {
+			time.Sleep(20 * time.Millisecond)
+		}
+		s, err := t.mux.AcceptStream()
 		if err != nil {
-			return ended(ctx)
+			return t.ended(ctx)
 		}
 		t.conns.Go(func() {
 			dialer := net.Dialer{Timeout: dialTimeout}
 			conn, err := dialer.DialContext(t.ctx, "tcp", target)
 			if err != nil {
-				s.Close()
+				_ = s.Close() // without an end, so the client sees a failure
 				if t.ctx.Err() == nil {
 					fmt.Fprintf(status, "The other side tried to connect: %v\n", err)
 				}
@@ -172,24 +212,26 @@ func (t *Tunnel) Forward(ctx context.Context, target string, status io.Writer) e
 // host leaves. It closes ln.
 func (t *Tunnel) Listen(ctx context.Context, ln net.Listener) error {
 	defer t.Close()
+	defer t.closeOnCancel(ctx)()
 	defer ln.Close()
-	stop := context.AfterFunc(t.ctx, func() { ln.Close() })
-	defer stop()
-	stopCtx := context.AfterFunc(ctx, func() { ln.Close() })
-	defer stopCtx()
+	defer context.AfterFunc(t.ctx, func() { ln.Close() })()
 
 	for {
 		conn, err := ln.Accept()
-		if err != nil {
-			if ctx.Err() == nil && t.ctx.Err() == nil {
-				return fmt.Errorf("accepting connections: %w", err)
-			}
-			return ended(ctx)
+		switch {
+		case err == nil:
+		case t.ctx.Err() != nil:
+			return t.ended(ctx)
+		case errors.Is(err, syscall.EMFILE), errors.Is(err, syscall.ENFILE):
+			time.Sleep(100 * time.Millisecond) // it will pass
+			continue
+		default:
+			return fmt.Errorf("accepting connections: %w", err)
 		}
 		t.conns.Go(func() {
 			s, err := t.mux.OpenStream()
 			if err != nil {
-				conn.Close()
+				bridge.Abort(conn.(*net.TCPConn))
 				return
 			}
 			t.join(conn, s)
@@ -198,58 +240,34 @@ func (t *Tunnel) Listen(ctx context.Context, ln net.Listener) error {
 }
 
 // Pipe opens one connection through the tunnel and joins it to in and out. It
-// returns when the target has finished sending.
+// returns when the target has finished sending, whether or not in has ended.
 func (t *Tunnel) Pipe(ctx context.Context, in io.Reader, out io.Writer) error {
 	defer t.Close()
-	stop := context.AfterFunc(ctx, func() { t.mux.Close() })
-	defer stop()
+	defer t.closeOnCancel(ctx)()
 
-	s, err := t.mux.OpenStream()
+	ys, err := t.mux.OpenStream()
 	if err != nil {
-		return ended(ctx)
+		return t.ended(ctx)
 	}
+	s := &stream{Stream: ys}
+	defer s.Close()
 	// Nothing can interrupt a read from in, so this may outlive us.
 	go func() {
-		_, _ = io.Copy(s, in)
-		s.Close()
+		if _, err := io.Copy(s, in); err == nil {
+			_ = s.CloseWrite()
+		}
 	}()
-	if _, err := io.Copy(out, s); err != nil {
+	_, err = io.Copy(out, s)
+	switch {
+	case errors.Is(err, errBrokeOff) && t.mux.IsClosed(), ctx.Err() != nil:
+		return t.ended(ctx)
+	default:
 		return err
 	}
-	return ctx.Err()
 }
 
 func (t *Tunnel) join(conn net.Conn, s *yamux.Stream) {
-	stop := context.AfterFunc(t.ctx, func() { conn.Close() })
-	defer stop()
-	bridge.Join(conn, &stream{Stream: s})
-}
-
-// stream notices when the peer has lost interest in it. yamux can't tell us
-// that the peer stopped reading, so an aborted download would block its sender
-// for as long as the tunnel lasts. A peer that has finished sending must
-// therefore keep reading.
-type stream struct {
-	*yamux.Stream
-	peerDone atomic.Bool
-}
-
-func (s *stream) Read(p []byte) (int, error) {
-	n, err := s.Stream.Read(p)
-	if err != nil {
-		s.peerDone.Store(true)
-		s.extend()
-	}
-	return n, err
-}
-
-func (s *stream) Write(p []byte) (int, error) {
-	if s.peerDone.Load() {
-		s.extend()
-	}
-	return s.Stream.Write(p)
-}
-
-func (s *stream) extend() {
-	_ = s.SetWriteDeadline(time.Now().Add(stallTimeout))
+	tcp := conn.(*net.TCPConn)
+	defer context.AfterFunc(t.ctx, func() { bridge.Abort(tcp) })()
+	bridge.Join(tcp, &stream{Stream: s})
 }

@@ -68,9 +68,9 @@ func passwordToScalar(password []byte) (*edwards25519.Scalar, error) {
 }
 
 // decodeElement parses a peer's group element. It accepts only the canonical
-// encoding of a point in the prime-order subgroup other than the identity, as
-// python-spake2 does. SetBytes on its own also accepts small-order and
-// mixed-order points.
+// encoding of a point in the prime-order subgroup other than the identity.
+// SetBytes on its own also accepts small-order and mixed-order points, which
+// python-spake2 rejects.
 func decodeElement(b []byte) (*edwards25519.Point, error) {
 	p, err := new(edwards25519.Point).SetBytes(b)
 	if err != nil {

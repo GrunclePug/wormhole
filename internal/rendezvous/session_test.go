@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -200,8 +201,8 @@ func TestCloseDoesNotHang(t *testing.T) {
 	}
 }
 
-// TestReflectedMessages: a relay that plays our own messages back to us, under
-// our side or another, must not get a session out of it.
+// TestReflectedMessages: a relay that plays our own messages back to us must
+// not get a session out of it.
 func TestReflectedMessages(t *testing.T) {
 	url := fakeServer(t, func(ctx context.Context, c *websocket.Conn) {
 		say(ctx, c, `{"type":"welcome","welcome":{}}`)
@@ -222,6 +223,58 @@ func TestReflectedMessages(t *testing.T) {
 	}
 	if _, err := s.EstablishKey(testContext(t)); err == nil {
 		t.Fatal("EstablishKey accepted a reflected exchange")
+	}
+}
+
+// TestRelayCannotChooseTheCode: the nameplate is the start of the code that the
+// user reads out. This one shows a code that the relay knows, and hides ours.
+func TestRelayCannotChooseTheCode(t *testing.T) {
+	for _, nameplate := range []string{`7-crossover-clockwork\n\u001b[8m`, "7-crossover-clockwork", "", strings.Repeat("7", 1000)} {
+		url := fakeServer(t, func(ctx context.Context, c *websocket.Conn) {
+			say(ctx, c, `{"type":"welcome","welcome":{}}`)
+			say(ctx, c, `{"type":"allocated","nameplate":"`+nameplate+`"}`)
+			say(ctx, c, `{"type":"claimed","mailbox":"m"}`)
+			if nameplate == "" {
+				say(ctx, c, `{"type":"error","error":"none left"}`)
+			}
+			<-ctx.Done()
+		})
+		if _, code, err := rendezvous.NewSession(testContext(t), url, appID, 2); err == nil || code != "" {
+			t.Errorf("NewSession = %q, %v", code, err)
+		}
+	}
+}
+
+// TestRelayCannotFillMemory: only the bodies of messages used to count.
+func TestRelayCannotFillMemory(t *testing.T) {
+	sent := make(chan int, 1)
+	url := fakeServer(t, func(ctx context.Context, c *websocket.Conn) {
+		say(ctx, c, `{"type":"welcome","welcome":{}}`)
+		say(ctx, c, `{"type":"claimed","mailbox":"m"}`)
+		big := strings.Repeat("a", 1<<20)
+		for i := range 40 {
+			say(ctx, c, fmt.Sprintf(`{"type":"message","side":"%s","phase":"%d","body":""}`, big, i))
+			say(ctx, c, fmt.Sprintf(`{"type":"message","side":"x","phase":"%d%s","body":""}`, i, big))
+		}
+		sent <- 1
+		<-ctx.Done()
+	})
+	ctx := testContext(t)
+	s, err := rendezvous.NewSessionWithCode(ctx, url, appID, "1-a-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(ctx, "")
+	select {
+	case <-sent:
+	case <-ctx.Done():
+		t.Fatal("the client stopped reading, so it held on to these messages")
+	}
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	if m.HeapAlloc > 40<<20 {
+		t.Errorf("%d MiB in use", m.HeapAlloc>>20)
 	}
 }
 

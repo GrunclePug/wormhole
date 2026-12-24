@@ -61,6 +61,9 @@ func TestParseCode(t *testing.T) {
 		{"   ", "", false},
 		{"4 purple sausages", "", false},
 		{" 4-purple-sausages", "", false},
+		{"4-café", "4", true},
+		{"4-cafe\u0301", "", false}, // the same to the eye, but not to the key exchange
+		{"4-a\x1b[2J", "", false},
 		// The relay would see the whole password.
 		{"42", "", false},
 		{"42-", "", false},

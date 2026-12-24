@@ -14,20 +14,18 @@ import (
 )
 
 const (
-	senderSide   = "aaaaaaaaaaaaaaaa"
-	receiverSide = "bbbbbbbbbbbbbbbb"
-	loopback     = "127.0.0.1:0"
-	deadRelay    = "tcp:127.0.0.1:1"
+	loopback  = "127.0.0.1:0"
+	deadRelay = "tcp:127.0.0.1:1"
 )
 
 func newPair(t *testing.T, senderOpts, receiverOpts Options) (s, r *Transit) {
 	t.Helper()
-	s, err := New(RoleSender, keyA, senderSide, senderOpts)
+	s, err := New(RoleSender, keyA, senderOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Close)
-	r, err = New(RoleReceiver, keyA, receiverSide, receiverOpts)
+	r, err = New(RoleReceiver, keyA, receiverOpts)
 	if err != nil {
 		t.Fatal(err)
 	}

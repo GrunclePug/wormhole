@@ -5,8 +5,10 @@ package transit
 import (
 	"context"
 	"crypto/hkdf"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,7 +57,7 @@ type Transit struct {
 }
 
 // New starts listening for the peer. The caller must Close the result.
-func New(role Role, key []byte, side string, opts Options) (*Transit, error) {
+func New(role Role, key []byte, opts Options) (*Transit, error) {
 	if len(key) != keySize {
 		return nil, fmt.Errorf("transit: key must be %d bytes, got %d", keySize, len(key))
 	}
@@ -79,11 +81,20 @@ func New(role Role, key []byte, side string, opts Options) (*Transit, error) {
 	if addr.IP.IsUnspecified() {
 		hosts = localAddresses()
 	}
-	t := &Transit{role: role, side: side, relay: relay, key: key, listener: ln}
+	t := &Transit{role: role, side: newSide(), relay: relay, key: key, listener: ln}
 	for _, h := range hosts {
 		t.direct = append(t.direct, hint{Type: typeDirect, Hostname: h, Port: addr.Port})
 	}
 	return t, nil
+}
+
+// newSide identifies us to the transit relay, which must not join two of our
+// own connections. It isn't the side that the mailbox server knows, or the two
+// could tell that they are serving the same people.
+func newSide() string {
+	b := make([]byte, 8)
+	rand.Read(b) // never fails: crypto/rand aborts the program instead
+	return hex.EncodeToString(b)
 }
 
 // Close stops listening. It leaves an established connection alone.

@@ -233,11 +233,6 @@ func (s *Session) sessionKey() ([]byte, error) {
 	return s.key, nil
 }
 
-// Side returns our random side identifier.
-func (s *Session) Side() string {
-	return s.client.side
-}
-
 // SendAppMessage encrypts and sends the next message to the peer.
 func (s *Session) SendAppMessage(ctx context.Context, plaintext []byte) error {
 	if len(plaintext) > MaxMessage {

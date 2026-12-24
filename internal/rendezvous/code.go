@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"strings"
+	"unicode"
 )
 
 // ZeroCode is the reference client's "zero mode" code. It is public, so it
@@ -43,13 +44,22 @@ func ParseCode(code string) (nameplate string, err error) {
 		return "0", nil
 	}
 	nameplate, password, ok := strings.Cut(code, "-")
-	if !ok || nameplate == "" || password == "" || strings.ContainsAny(code, " \t\r\n") {
+	if !ok || !isNameplate(nameplate) || password == "" {
 		return "", errBadCode
 	}
-	for _, r := range nameplate {
-		if r < '0' || r > '9' {
+	for _, r := range password {
+		switch {
+		case !unicode.IsGraphic(r) || unicode.IsSpace(r):
 			return "", errBadCode
+		case unicode.IsMark(r):
+			// The two sides could type the same text in different ways, which
+			// would make it a different password.
+			return "", errors.New("a code can't have combining characters")
 		}
 	}
 	return nameplate, nil
+}
+
+func isNameplate(s string) bool {
+	return s != "" && len(s) <= 40 && strings.Trim(s, "0123456789") == ""
 }

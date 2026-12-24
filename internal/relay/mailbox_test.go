@@ -141,10 +141,13 @@ func TestMailboxTurnsAwayAThirdSide(t *testing.T) {
 }
 
 func TestMailboxIDsAreNotPredictable(t *testing.T) {
-	url, _ := relaytest.Start(t)
-	mb := connect(t, url, "app", "a").claimAndOpen("5")
-	if strings.Contains(mb, "5") && len(mb) < 20 {
-		t.Fatalf("mailbox ID %q can be guessed from the nameplate", mb)
+	seen := map[string]bool{}
+	for range 3 {
+		url, _ := relaytest.Start(t)
+		seen[connect(t, url, "app", "a").claimAndOpen("5")] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("the same nameplate always gets the same mailbox: %v", seen)
 	}
 }
 

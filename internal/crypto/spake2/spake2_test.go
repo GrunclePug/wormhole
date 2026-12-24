@@ -215,8 +215,8 @@ func TestPhaseEncryption(t *testing.T) {
 	}
 }
 
-// TestFinishRejectsInvalidElements uses the points python-spake2 rejects too.
-// Before the subgroup check, a peer could send small-order and mixed-order
+// TestFinishRejectsInvalidElements uses points that python-spake2 rejects too,
+// except for the non-canonical one. Before the subgroup check, a peer could send small-order and mixed-order
 // points and have them accepted.
 func TestFinishRejectsInvalidElements(t *testing.T) {
 	tests := map[string]string{
@@ -283,6 +283,32 @@ func TestDecryptPhaseRejectsShortAndTampered(t *testing.T) {
 		bad[i] ^= 1
 		if _, err := DecryptPhase(key, bad); !errors.Is(err, ErrDecryptionFailed) {
 			t.Fatalf("flipped bit in byte %d: %v", i, err)
+		}
+	}
+}
+
+// TestPythonDerivedKeys has what the reference client derives from the key
+// 00 01 02 .. 1f. The side is part of a phase key, so that the relay can't pass
+// off one side's message as the other's.
+func TestPythonDerivedKeys(t *testing.T) {
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i)
+	}
+	phaseKey := func(side, phase string) func() ([]byte, error) {
+		return func() ([]byte, error) { return DerivePhaseKey(key, side, phase) }
+	}
+	for _, tt := range []struct {
+		name   string
+		derive func() ([]byte, error)
+		want   string
+	}{
+		{"version", phaseKey("0123456789abcdef", "version"), "86eeb10906fe3c0acf6e399537e825557f3d4bdaba8ff955a28e47a3d3c0fd03"},
+		{"phase 0", phaseKey("0123456789abcdef", "0"), "ce1d9b0c538d8bfa04069e5f98f773d9c9efbe797984cea809302fc456ec434e"},
+		{"verifier", func() ([]byte, error) { return DeriveVerifier(key) }, "116c6e41d0faf2886a5b488079748585db2c4d6d151cca6c580055e1bd176459"},
+	} {
+		if got, err := tt.derive(); err != nil || hex.EncodeToString(got) != tt.want {
+			t.Errorf("%s: got %x, %v; want %s", tt.name, got, err, tt.want)
 		}
 	}
 }

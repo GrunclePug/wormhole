@@ -268,8 +268,8 @@ func TestOwnTransitThroughPythonRelay(t *testing.T) {
 	defer cancel()
 	opts := transit.Options{Relay: pythonServers(t).transit, Listen: "127.0.0.1:0"}
 	key := bytes.Repeat([]byte{7}, 32)
-	open := func(role transit.Role, side string) *transit.Transit {
-		tr, err := transit.New(role, key, side, opts)
+	open := func(role transit.Role) *transit.Transit {
+		tr, err := transit.New(role, key, opts)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -280,7 +280,7 @@ func TestOwnTransitThroughPythonRelay(t *testing.T) {
 		h.Hints = slices.DeleteFunc(h.Hints, func(raw json.RawMessage) bool { return !bytes.Contains(raw, []byte("relay-v1")) })
 		return h
 	}
-	a, b := open(transit.RoleSender, "aaaaaaaaaaaaaaaa"), open(transit.RoleReceiver, "bbbbbbbbbbbbbbbb")
+	a, b := open(transit.RoleSender), open(transit.RoleReceiver)
 	a.AddPeerHints(relayOnly(b.Hints()))
 	b.AddPeerHints(relayOnly(a.Hints()))
 	errc := make(chan error, 1)

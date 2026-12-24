@@ -48,6 +48,12 @@ type Hints struct {
 	Hints     []json.RawMessage `json:"hints-v1"`
 }
 
+// CheckRelay reports what is wrong with a relay address, if anything.
+func CheckRelay(relay string) error {
+	_, err := parseRelay(relay)
+	return err
+}
+
 // parseRelay parses a relay address such as "tcp:host:port" or "host:port".
 func parseRelay(relay string) (hint, error) {
 	host, portStr, err := net.SplitHostPort(strings.TrimPrefix(relay, "tcp:"))

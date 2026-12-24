@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -24,6 +25,15 @@ const (
 	// maxPending bounds the peer messages held until someone asks for them.
 	// Past it the client stops reading, which pushes back on the server.
 	maxPending = 32 << 20
+
+	// maxID bounds the short strings from the server: nameplates, sides and
+	// phases.
+	maxID = 256
+
+	// writeChunk splits what we send into WebSocket frames. Answers to pings
+	// go in between, so that a big message on a slow line doesn't hold them up
+	// until the server gives up on us.
+	writeChunk = 32 << 10
 
 	welcomeTimeout = 10 * time.Second
 	closeTimeout   = 2 * time.Second
@@ -108,7 +118,16 @@ func (c *client) send(ctx context.Context, v any) error {
 	if err != nil {
 		return err
 	}
-	return c.conn.Write(ctx, websocket.MessageBinary, data)
+	w, err := c.conn.Writer(ctx, websocket.MessageBinary)
+	if err != nil {
+		return err
+	}
+	for chunk := range slices.Chunk(data, writeChunk) {
+		if _, err := w.Write(chunk); err != nil {
+			return err
+		}
+	}
+	return w.Close()
 }
 
 // broadcast wakes everyone in await. The caller holds c.mu.
@@ -213,11 +232,12 @@ func (c *client) handle(msg serverMsg) {
 		if msg.Side == c.side {
 			return
 		}
-		if _, dup := c.pending[msg.Phase]; dup {
+		if _, dup := c.pending[msg.Phase]; dup || len(msg.Side) > maxID || len(msg.Phase) > maxID {
 			return
 		}
-		c.pending[msg.Phase] = peerMessage{side: msg.Side, body: msg.Body}
-		c.pendingN += len(msg.Phase) + len(msg.Body)
+		m := peerMessage{side: msg.Side, body: msg.Body}
+		c.pending[msg.Phase] = m
+		c.pendingN += m.cost()
 	case "error":
 		if c.err == nil {
 			c.err = relayError(msg.Error)
@@ -241,7 +261,15 @@ func (c *client) allocate(ctx context.Context) (string, error) {
 		nameplate = c.nameplate
 		return nameplate != ""
 	})
-	return nameplate, err
+	if err != nil {
+		return "", err
+	}
+	// It becomes part of the code we show. Anything but a number could make
+	// that look like a different code, one that the relay knows.
+	if !isNameplate(nameplate) {
+		return "", fmt.Errorf("the relay assigned an invalid nameplate: %.100q", nameplate)
+	}
+	return nameplate, nil
 }
 
 func (c *client) claim(ctx context.Context, nameplate string) (string, error) {
@@ -278,7 +306,7 @@ func (c *client) receive(ctx context.Context, phase string) (side string, body [
 		}
 		msg = m
 		delete(c.pending, phase)
-		c.pendingN -= len(phase) + len(m.body)
+		c.pendingN -= m.cost()
 		c.broadcast()
 		return true
 	})

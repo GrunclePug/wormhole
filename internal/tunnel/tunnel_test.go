@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/grunclepug/wormhole/internal/relay/relaytest"
 	"github.com/grunclepug/wormhole/internal/rendezvous"
 	"github.com/grunclepug/wormhole/internal/transit"
+	"github.com/hashicorp/yamux"
 )
 
 var loopback = transit.Options{Relay: "tcp:127.0.0.1:1", Listen: "127.0.0.1:0"}
@@ -197,34 +200,152 @@ func TestLeaving(t *testing.T) {
 
 // TestAbortedDownload: yamux doesn't tell the host that nobody reads any more.
 func TestAbortedDownload(t *testing.T) {
-	old := stallTimeout
-	stallTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { stallTimeout = old })
-
-	ctx := testContext(t)
-	ended := make(chan error, 1)
-	r := run(t, ctx, ctx, target(t, func(c *net.TCPConn) {
-		for {
-			if _, err := c.Write(make([]byte, 32<<10)); err != nil {
-				ended <- nil
-				return
+	for _, finishFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("after the request ended=%v", finishFirst), func(t *testing.T) {
+			ctx := testContext(t)
+			ended := make(chan error, 1)
+			r := run(t, ctx, ctx, target(t, func(c *net.TCPConn) {
+				for {
+					if _, err := c.Write(make([]byte, 32<<10)); err != nil {
+						ended <- nil
+						return
+					}
+				}
+			}))
+			c := dial(t, r.addr)
+			if finishFirst {
+				c.CloseWrite()
 			}
-		}
-	}))
-	c := dial(t, r.addr)
-	if _, err := io.ReadFull(c, make([]byte, 1000)); err != nil {
-		t.Fatal(err)
+			if _, err := io.ReadFull(c, make([]byte, 1000)); err != nil {
+				t.Fatal(err)
+			}
+			c.SetLinger(0)
+			c.Close()
+			waitFor(t, "the endless download", ended)
+		})
 	}
-	c.SetLinger(0)
-	c.Close()
-	waitFor(t, "the endless download", ended)
 }
 
-func TestTargetDown(t *testing.T) {
+// TestBrokenConnections: a download that was cut short must not look complete.
+func TestBrokenConnections(t *testing.T) {
+	t.Run("the target is down", func(t *testing.T) {
+		ctx := testContext(t)
+		r := run(t, ctx, ctx, "127.0.0.1:1")
+		if data, err := io.ReadAll(dial(t, r.addr)); err == nil {
+			t.Fatalf("got %q and a normal end", data)
+		}
+	})
+	t.Run("the target breaks", func(t *testing.T) {
+		ctx := testContext(t)
+		r := run(t, ctx, ctx, target(t, func(c *net.TCPConn) {
+			io.WriteString(c, "part")
+			io.ReadFull(c, make([]byte, 2))
+			c.SetLinger(0)
+		}))
+		c := dial(t, r.addr)
+		if _, err := io.ReadFull(c, make([]byte, 4)); err != nil {
+			t.Fatal(err)
+		}
+		io.WriteString(c, "go")
+		if data, err := io.ReadAll(c); err == nil {
+			t.Fatalf("got %q and a normal end", data)
+		}
+	})
+	t.Run("the host stops", func(t *testing.T) {
+		ctx := testContext(t)
+		hostCtx, stopHost := context.WithCancel(ctx)
+		defer stopHost()
+		r := run(t, ctx, hostCtx, target(t, func(c *net.TCPConn) {
+			io.WriteString(c, "part")
+			io.Copy(io.Discard, c)
+		}))
+		c := dial(t, r.addr)
+		if _, err := io.ReadFull(c, make([]byte, 4)); err != nil {
+			t.Fatal(err)
+		}
+		stopHost()
+		if data, err := io.ReadAll(c); err == nil {
+			t.Fatalf("got %q and a normal end", data)
+		}
+	})
+	t.Run("the client breaks", func(t *testing.T) {
+		ctx := testContext(t)
+		upload := make(chan error, 1)
+		r := run(t, ctx, ctx, target(t, func(c *net.TCPConn) {
+			_, err := io.Copy(io.Discard, c)
+			if err == nil {
+				err = errors.New("a normal end")
+			} else {
+				err = nil
+			}
+			upload <- err
+		}))
+		c := dial(t, r.addr)
+		io.WriteString(c, "part")
+		c.SetLinger(0)
+		c.Close()
+		if err := waitFor(t, "the target", upload); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// TestConnectionLimit has a client that opens connections without end.
+func TestConnectionLimit(t *testing.T) {
 	ctx := testContext(t)
-	r := run(t, ctx, ctx, "127.0.0.1:1")
-	if data, err := io.ReadAll(dial(t, r.addr)); err != nil || len(data) > 0 {
-		t.Fatalf("got %q, %v", data, err)
+	host, client := connectPair(t, ctx)
+	var open, most atomic.Int32
+	addr := target(t, func(c *net.TCPConn) {
+		most.Store(max(most.Load(), open.Add(1)))
+		defer open.Add(-1)
+		io.Copy(io.Discard, c)
+	})
+	go host.Forward(ctx, addr, io.Discard)
+
+	const total = maxStreams + 100
+	streams := make(chan *yamux.Stream, total)
+	go func() {
+		for range total {
+			s, err := client.mux.OpenStream()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			streams <- s
+		}
+	}()
+	var opened []*yamux.Stream
+	for len(opened) < maxStreams {
+		opened = append(opened, <-streams)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := most.Load(); n > maxStreams {
+		t.Errorf("%d connections at once", n)
+	}
+	// The rest must get their turn.
+	for _, s := range opened {
+		s.Close()
+	}
+	for len(opened) < total {
+		select {
+		case s := <-streams:
+			opened = append(opened, s)
+			s.Close()
+		case <-ctx.Done():
+			t.Fatalf("only %d connections went through", len(opened))
+		}
+	}
+}
+
+// TestLostLine: only a peer that hangs up has left.
+func TestLostLine(t *testing.T) {
+	ctx := testContext(t)
+	host, client := connectPair(t, ctx)
+	done := make(chan error, 1)
+	go func() { done <- client.Forward(ctx, "127.0.0.1:1", io.Discard) }()
+	host.line.Write([]byte("not what yamux expects"))
+	if err := waitFor(t, "the client", done); !errors.Is(err, errLost) {
+		t.Errorf("got %v", err)
 	}
 }
 
@@ -248,6 +369,24 @@ func TestPipe(t *testing.T) {
 	go func() { done <- client.Pipe(ctx, in, &out) }()
 	if err := waitFor(t, "Pipe", done); err != nil || out.String() != "HELLO" {
 		t.Fatalf("got %q, %v", out.String(), err)
+	}
+}
+
+func TestPipeFailure(t *testing.T) {
+	ctx := testContext(t)
+	host, client := connectPair(t, ctx)
+	go host.Forward(ctx, "127.0.0.1:1", io.Discard)
+	if err := client.Pipe(ctx, strings.NewReader("hello"), io.Discard); !errors.Is(err, errBrokeOff) {
+		t.Errorf("target down: %v", err)
+	}
+
+	host, client = connectPair(t, ctx)
+	hostCtx, stopHost := context.WithCancel(ctx)
+	go host.Forward(hostCtx, target(t, func(c *net.TCPConn) { stopHost(); io.Copy(io.Discard, c) }), io.Discard)
+	in, inW := io.Pipe()
+	defer inW.Close()
+	if err := client.Pipe(ctx, in, io.Discard); !errors.Is(err, ErrPeerLeft) {
+		t.Errorf("host stopped: %v", err)
 	}
 }
 

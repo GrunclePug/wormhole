@@ -195,7 +195,7 @@ func (r *receiver) connect(ctx context.Context, res *resume) (*transit.RecordPip
 	if err != nil {
 		return nil, err
 	}
-	tr, err := transit.New(transit.RoleReceiver, key, r.sess.Side(), r.opts.Transit)
+	tr, err := transit.New(transit.RoleReceiver, key, r.opts.Transit)
 	if err != nil {
 		Refuse(ctx, r.sess, "could not set up the transfer")
 		return nil, err

@@ -8,10 +8,17 @@ import (
 	"time"
 )
 
+// Conn is a connection that can finish sending and still receive.
+type Conn interface {
+	net.Conn
+	CloseWrite() error
+}
+
 // Join copies data both ways between a and b until both directions are done,
-// then closes both. When one side finishes sending, Join passes that on as a
-// half-close, so the other side can still send the rest of its reply.
-func Join(a, b net.Conn) {
+// then closes both. When one side finishes sending, Join passes that on, so the
+// other side can still send the rest of its reply. When one side breaks, the
+// other is cut off too, in a way that doesn't look like a normal end.
+func Join(a, b Conn) {
 	defer a.Close()
 	defer b.Close()
 
@@ -21,27 +28,23 @@ func Join(a, b net.Conn) {
 	wg.Wait()
 }
 
-func oneWay(dst, src net.Conn) {
-	if _, err := io.Copy(dst, src); err != nil {
-		// One of them is broken, so the other direction is pointless too.
-		abort(dst)
-		abort(src)
-		return
+func oneWay(dst, src Conn) {
+	_, err := io.Copy(dst, src)
+	if err == nil {
+		err = dst.CloseWrite()
 	}
-	closeWrite(dst)
+	if err != nil {
+		Abort(dst)
+		Abort(src)
+	}
 }
 
-func abort(c net.Conn) {
+// Abort closes c in a way that tells the other side that something broke.
+func Abort(c Conn) {
+	if tcp, ok := c.(*net.TCPConn); ok {
+		_ = tcp.SetLinger(0) // makes Close send a reset
+	}
 	// Closing a yamux stream doesn't interrupt a Read on it. A deadline does.
 	_ = c.SetDeadline(time.Unix(1, 0))
-	_ = c.Close()
-}
-
-func closeWrite(c net.Conn) {
-	if hc, ok := c.(interface{ CloseWrite() error }); ok {
-		_ = hc.CloseWrite()
-		return
-	}
-	// Closing a yamux stream only ends our side of it.
 	_ = c.Close()
 }

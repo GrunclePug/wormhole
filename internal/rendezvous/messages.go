@@ -66,6 +66,9 @@ type peerMessage struct {
 	body string // hex
 }
 
+// cost estimates the memory that m takes up.
+func (m peerMessage) cost() int { return 1024 + len(m.body) }
+
 // pakePayload is the body of phase "pake".
 type pakePayload struct {
 	PakeV1 string `json:"pake_v1"` // hex

@@ -6,27 +6,47 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	mathrand "math/rand/v2"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 )
 
 const (
-	maxFrame     = 16 << 20  // one client message
-	maxStored    = 256 << 20 // all mailboxes together
-	trimAbove    = 1 << 20   // a mailbox forgets delivered messages past this
-	maxID        = 256       // app IDs, sides, mailbox IDs, phases, message IDs
+	maxFrame     = 16 << 20 // one client message
+	freeFrame    = 64 << 10 // the part of it that doesn't count towards limits.reading
+	chunkSize    = 32 << 10
+	trimAbove    = 1 << 20 // a mailbox forgets delivered messages past this
+	maxID        = 256     // app IDs, sides, mailbox IDs, phases, message IDs
 	idleLimit    = 11 * time.Minute
 	pruneEvery   = time.Minute
 	pingEvery    = time.Minute
 	writeTimeout = time.Minute
 )
+
+// limits keep the relay from running out of memory, whatever its clients do.
+type limits struct {
+	clients   int
+	mailboxes int
+	mailbox   int   // bytes stored in one mailbox
+	stored    int   // bytes stored in all of them
+	reading   int64 // bytes of unfinished messages from all clients
+}
+
+var defaultLimits = limits{
+	clients:   4096,
+	mailboxes: 100_000,
+	mailbox:   32 << 20,
+	stored:    256 << 20,
+	reading:   128 << 20,
+}
 
 var (
 	errCrowded  = errors.New("crowded")
@@ -37,6 +57,10 @@ var (
 // mailboxServer introduces pairs of clients to each other. Each claims the same
 // nameplate, which names a mailbox, and they exchange messages through that.
 type mailboxServer struct {
+	limits  limits
+	clients atomic.Int64
+	reading atomic.Int64
+
 	mu         sync.Mutex
 	nameplates map[key]*nameplate
 	mailboxes  map[key]*mailbox
@@ -53,6 +77,7 @@ type nameplate struct {
 }
 
 type mailbox struct {
+	nameplate string          // that it was made for, if any
 	sides     map[string]bool // whether the side still has it open
 	listeners []*client
 	log       []entry
@@ -65,10 +90,11 @@ type mailbox struct {
 type entry []byte
 
 // client is one WebSocket connection. Its fields are guarded by
-// mailboxServer.mu, except for conn and wake.
+// mailboxServer.mu, except for the first three.
 type client struct {
-	conn *websocket.Conn
-	wake chan struct{} // there may be something to deliver
+	conn   *websocket.Conn
+	cancel context.CancelFunc // ends the connection
+	wake   chan struct{}      // there may be something to deliver
 
 	app, side string
 	nameplate string
@@ -84,12 +110,18 @@ type client struct {
 
 func newMailboxServer() *mailboxServer {
 	return &mailboxServer{
+		limits:     defaultLimits,
 		nameplates: make(map[key]*nameplate),
 		mailboxes:  make(map[key]*mailbox),
 	}
 }
 
 func (s *mailboxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	defer s.clients.Add(-1)
+	if s.clients.Add(1) > int64(s.limits.clients) {
+		http.Error(w, "too many clients", http.StatusServiceUnavailable)
+		return
+	}
 	// Nothing here depends on who the browser user is, so any origin may
 	// connect, as with the reference server.
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
@@ -101,7 +133,7 @@ func (s *mailboxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	c := &client{conn: conn, wake: make(chan struct{}, 1)}
+	c := &client{conn: conn, cancel: cancel, wake: make(chan struct{}, 1)}
 	defer s.disconnect(c)
 
 	if c.send(ctx, map[string]any{"type": "welcome", "welcome": map[string]any{}}) != nil {
@@ -113,7 +145,7 @@ func (s *mailboxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	for {
-		_, data, err := conn.Read(ctx)
+		data, err := s.read(ctx, conn)
 		if err != nil {
 			return
 		}
@@ -137,6 +169,34 @@ func (s *mailboxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// read returns the next message. What it reads counts towards limits.reading
+// until the message is complete, or a few slow clients could fill the memory.
+func (s *mailboxServer) read(ctx context.Context, conn *websocket.Conn) ([]byte, error) {
+	_, r, err := conn.Reader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var data []byte
+	counted := int64(0)
+	defer func() { s.reading.Add(-counted) }()
+	for chunk := make([]byte, chunkSize); ; {
+		n, err := r.Read(chunk)
+		data = append(data, chunk[:n]...)
+		if err == io.EOF {
+			return data, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > freeFrame {
+			counted += int64(n)
+			if s.reading.Add(int64(n)) > s.limits.reading {
+				return nil, errFull
+			}
+		}
+	}
+}
+
 func (c *client) send(ctx context.Context, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -148,7 +208,17 @@ func (c *client) send(ctx context.Context, v any) error {
 func (c *client) write(ctx context.Context, data []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
-	return c.conn.Write(ctx, websocket.MessageText, data)
+	w, err := c.conn.Writer(ctx, websocket.MessageText)
+	if err != nil {
+		return err
+	}
+	// In pieces, so that answers to pings can go in between.
+	for chunk := range slices.Chunk(data, chunkSize) {
+		if _, err := w.Write(chunk); err != nil {
+			return err
+		}
+	}
+	return w.Close()
 }
 
 // request holds the fields of every client-to-server message.
@@ -227,18 +297,15 @@ func (s *mailboxServer) allocate(c *client) (map[string]any, error) {
 	return map[string]any{"type": "allocated", "nameplate": id}, nil
 }
 
-// freeNameplate picks a random unused nameplate, as short as possible.
+// freeNameplate picks a random unused nameplate. It is a short one unless many
+// of those are taken.
 func (s *mailboxServer) freeNameplate(app string) (string, error) {
-	for low := 1; low < 1_000_000; low *= 10 {
-		var free []string
-		for n := low; n < low*10; n++ {
-			id := strconv.Itoa(n)
+	for low := 1; low <= 10_000_000; low *= 10 {
+		for range 20 {
+			id := strconv.Itoa(low + mathrand.IntN(9*low))
 			if _, used := s.nameplates[key{app, id}]; !used {
-				free = append(free, id)
+				return id, nil
 			}
-		}
-		if len(free) > 0 {
-			return free[mathrand.IntN(len(free))], nil
 		}
 	}
 	return "", errFull
@@ -265,6 +332,11 @@ func (s *mailboxServer) claimSide(c *client, id string) (mailboxID string, err e
 	np := s.nameplates[key{c.app, id}]
 	if np == nil {
 		np = &nameplate{mailbox: strings.ToLower(rand.Text()), sides: make(map[string]bool)}
+		box, err := s.openSide(c, np.mailbox)
+		if err != nil {
+			return "", err
+		}
+		box.nameplate = id
 		s.nameplates[key{c.app, id}] = np
 	}
 	if held, known := np.sides[c.side]; known && !held {
@@ -307,6 +379,9 @@ func (s *mailboxServer) openSide(c *client, id string) (*mailbox, error) {
 	k := key{c.app, id}
 	box := s.mailboxes[k]
 	if box == nil {
+		if len(s.mailboxes) >= s.limits.mailboxes {
+			return nil, errFull
+		}
 		box = &mailbox{sides: make(map[string]bool)}
 		s.mailboxes[k] = box
 	}
@@ -350,7 +425,15 @@ func (s *mailboxServer) add(c *client, req request) error {
 	}
 	box := c.box
 	s.trim(box)
-	if s.stored+len(msg) > maxStored {
+	if box.size+len(msg) > s.limits.mailbox {
+		return errFull
+	}
+	// If someone fills up the relay, it is their mailbox that has to go, or
+	// this one if it is as large.
+	for s.stored+len(msg) > s.limits.stored {
+		s.evictLargest()
+	}
+	if c.box == nil {
 		return errFull
 	}
 	box.log = append(box.log, msg)
@@ -363,15 +446,34 @@ func (s *mailboxServer) add(c *client, req request) error {
 	return nil
 }
 
+func (s *mailboxServer) evictLargest() {
+	var largest key
+	size := -1
+	for k, box := range s.mailboxes {
+		if box.size > size {
+			largest, size = k, box.size
+		}
+	}
+	for _, l := range s.mailboxes[largest].listeners {
+		l.cancel() // or they would wait for messages that never come
+	}
+	s.deleteMailbox(largest)
+}
+
 // trim forgets old messages of a long conversation once both sides have them.
 // Until then the log must stay whole, for a side that has yet to connect.
 func (s *mailboxServer) trim(box *mailbox) {
-	if box.size < trimAbove || len(box.listeners) < 2 {
+	if box.size < trimAbove {
 		return
 	}
 	seen := box.dropped + len(box.log)
+	here := make(map[string]bool)
 	for _, l := range box.listeners {
+		here[l.side] = true
 		seen = min(seen, l.next)
+	}
+	if len(here) < 2 {
+		return
 	}
 	n := seen - box.dropped
 	if n == 0 {
@@ -431,10 +533,9 @@ func (s *mailboxServer) deleteMailbox(k key) {
 	}
 	s.stored -= box.size
 	delete(s.mailboxes, k)
-	for nk, np := range s.nameplates {
-		if nk.app == k.app && np.mailbox == k.id {
-			delete(s.nameplates, nk)
-		}
+	nk := key{k.app, box.nameplate}
+	if np := s.nameplates[nk]; np != nil && np.mailbox == k.id {
+		delete(s.nameplates, nk)
 	}
 }
 
@@ -469,6 +570,7 @@ func (s *mailboxServer) deliver(ctx context.Context, c *client) {
 			if c.write(ctx, msg) != nil {
 				return
 			}
+			s.delivered(c)
 			continue
 		}
 		select {
@@ -492,9 +594,13 @@ func (s *mailboxServer) nextFor(c *client) entry {
 	if c.box == nil || c.next-c.box.dropped >= len(c.box.log) {
 		return nil
 	}
-	msg := c.box.log[c.next-c.box.dropped]
+	return c.box.log[c.next-c.box.dropped]
+}
+
+func (s *mailboxServer) delivered(c *client) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	c.next++
-	return msg
 }
 
 func anyTrue(m map[string]bool) bool {

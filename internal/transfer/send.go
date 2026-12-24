@@ -174,7 +174,7 @@ func Send(ctx context.Context, sess *rendezvous.Session, src *Source, opts SendO
 	if err != nil {
 		return err
 	}
-	tr, err := transit.New(transit.RoleSender, key, sess.Side(), opts.Transit)
+	tr, err := transit.New(transit.RoleSender, key, opts.Transit)
 	if err != nil {
 		return err
 	}

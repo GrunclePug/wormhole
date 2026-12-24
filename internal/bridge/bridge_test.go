@@ -65,8 +65,8 @@ func TestBrokenConnectionEndsBothWays(t *testing.T) {
 	left, right, done := joined(t)
 	left.SetLinger(0)
 	left.Close() // sends a reset
-	if _, err := io.ReadAll(right); err != nil {
-		t.Logf("other side sees %v", err)
+	if _, err := io.ReadAll(right); err == nil {
+		t.Error("the other side sees a normal end")
 	}
 	wait(t, done)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"regexp"
 	"slices"
@@ -30,9 +31,9 @@ type transitServer struct {
 
 // waiter is a connection whose partner has not arrived yet.
 type waiter struct {
-	conn    net.Conn
+	conn    *net.TCPConn
 	side    string
-	partner net.Conn // guarded by transitServer.mu
+	partner *net.TCPConn // guarded by transitServer.mu
 }
 
 func newTransitServer() *transitServer {
@@ -46,17 +47,26 @@ func (s *transitServer) serve(ctx context.Context, ln net.Listener) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			return err
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			// Such as when we are out of file descriptors, which will pass.
+			slog.Warn("transit relay", "error", err)
+			select {
+			case <-time.After(time.Second):
+			case <-ctx.Done():
+			}
+			continue
 		}
 		go func() {
 			stop := context.AfterFunc(ctx, func() { conn.Close() })
 			defer stop()
-			s.handle(conn)
+			s.handle(conn.(*net.TCPConn))
 		}()
 	}
 }
 
-func (s *transitServer) handle(conn net.Conn) {
+func (s *transitServer) handle(conn *net.TCPConn) {
 	conn.SetDeadline(time.Now().Add(handshakeTimeout))
 	line, err := readLine(conn)
 	if err != nil {
@@ -109,7 +119,7 @@ func (s *transitServer) handle(conn net.Conn) {
 		return
 	}
 
-	for _, c := range []net.Conn{conn, partner} {
+	for _, c := range []*net.TCPConn{conn, partner} {
 		c.SetDeadline(time.Now().Add(handshakeTimeout))
 		if _, err := io.WriteString(c, "ok\n"); err != nil {
 			conn.Close()
