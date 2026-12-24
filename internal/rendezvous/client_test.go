@@ -2,6 +2,7 @@ package rendezvous
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ import (
 // TestPingDuringLargeMessage: servers drop a client that doesn't answer their
 // pings, which must not have to wait for a large message to go out.
 func TestPingDuringLargeMessage(t *testing.T) {
+	const size = 20 << 20 // twice that on its way, in hex
 	result := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
@@ -32,8 +34,14 @@ func TestPingDuringLargeMessage(t *testing.T) {
 		}
 		answered := make(chan error, 1)
 		go func() { answered <- c.Ping(ctx) }()
-		for buf := make([]byte, 64<<10); err == nil; {
-			_, err = msg.Read(buf)
+		buf := make([]byte, 64<<10)
+		for got := 0; got < size; { // half of it
+			n, err := msg.Read(buf)
+			if err != nil {
+				result <- err.Error()
+				return
+			}
+			got += n
 			time.Sleep(500 * time.Microsecond)
 		}
 		select {
@@ -43,8 +51,9 @@ func TestPingDuringLargeMessage(t *testing.T) {
 			}
 			result <- ""
 		default:
-			result <- "no answer to the ping before the end of the message"
+			result <- "no answer to the ping in the first half of the message"
 		}
+		io.Copy(io.Discard, msg)
 	}))
 	defer srv.Close()
 
@@ -55,7 +64,7 @@ func TestPingDuringLargeMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.abort()
-	if err := c.add(ctx, "0", make([]byte, 20<<20)); err != nil {
+	if err := c.add(ctx, "0", make([]byte, size)); err != nil {
 		t.Fatal(err)
 	}
 	if msg := <-result; msg != "" {

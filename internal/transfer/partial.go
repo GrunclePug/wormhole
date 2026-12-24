@@ -43,7 +43,8 @@ func hiddenPath(dir string) string {
 // a crash leaves something to resume from. If that name is taken, by a transfer
 // that was interrupted or is still running, it is at a hiddenPath instead.
 //
-// It is locked, so that no other transfer resumes from it or removes it.
+// It is locked, so that no other transfer resumes from it. And no transfer
+// removes the file of another.
 type partFile struct {
 	f      *os.File
 	path   string    // empty once it has been stored
@@ -51,13 +52,17 @@ type partFile struct {
 	hasher hash.Hash // over those bytes, once stream has passed them on
 }
 
-func createPart(dest string) (*partFile, error) {
+func createPart(dest destination) (*partFile, error) {
 	const flags = os.O_RDWR | os.O_CREATE | os.O_EXCL
-	path := partialPath(dest)
-	f, err := os.OpenFile(path, flags, 0o666)
+	mode := os.FileMode(0o666)
+	if dest.replace {
+		mode = 0o600 // the file it replaces may be private
+	}
+	path := partialPath(dest.path)
+	f, err := os.OpenFile(path, flags, mode)
 	if errors.Is(err, fs.ErrExist) {
-		path = hiddenPath(filepath.Dir(dest))
-		f, err = os.OpenFile(path, flags, 0o666)
+		path = hiddenPath(filepath.Dir(dest.path))
+		f, err = os.OpenFile(path, flags, mode)
 	}
 	if err != nil {
 		return nil, err
@@ -78,6 +83,8 @@ func lockPartial(path string) (*os.File, os.FileInfo, error) {
 	case err != nil:
 	case !st.Mode().IsRegular():
 		err = fmt.Errorf("%q is not a regular file", path)
+	case st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()):
+		err = fmt.Errorf("%q belongs to another user, who could still change it", path)
 	case errors.Is(syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB), syscall.EWOULDBLOCK):
 		err = fmt.Errorf("%q is in use by another transfer", path)
 	default:
@@ -96,8 +103,8 @@ func lockPartial(path string) (*os.File, os.FileInfo, error) {
 
 // resumePart opens what an earlier transfer to dest left, if it could be the
 // start of a file of the given size.
-func resumePart(ctx context.Context, dest string, size int64) (*partFile, error) {
-	path := partialPath(dest)
+func resumePart(ctx context.Context, dest destination, size int64) (*partFile, error) {
+	path := partialPath(dest.path)
 	f, st, err := lockPartial(path)
 	if err != nil {
 		return nil, err
@@ -107,6 +114,9 @@ func resumePart(ctx context.Context, dest string, size int64) (*partFile, error)
 		err = fmt.Errorf("%q doesn't fit the offered file", path)
 	} else {
 		_, err = io.Copy(p.hasher, ctxReader{ctx, f})
+	}
+	if dest.replace {
+		_ = f.Chmod(0o600) // as in createPart
 	}
 	if err != nil {
 		f.Close()
@@ -124,9 +134,7 @@ func (p *partFile) Write(b []byte) (int, error) {
 // store moves the finished file into place.
 func (p *partFile) store(dest destination) error {
 	if dest.replace {
-		if st, err := os.Lstat(dest.path); err == nil {
-			_ = p.f.Chmod(st.Mode().Perm())
-		}
+		_ = p.f.Chmod(dest.mode) // some file systems can't
 	}
 	// The sender may delete its copy once we confirm.
 	if err := p.f.Sync(); err != nil {
@@ -149,30 +157,16 @@ func (p *partFile) store(dest destination) error {
 	return nil
 }
 
-// close ends the use of the file. If the transfer to dest failed and can be
-// resumed, it returns where the user finds what arrived.
-func (p *partFile) close(dest string, resumable bool) (kept string) {
+// close ends the use of the file. If the transfer failed and can be resumed, it
+// keeps what arrived and returns where that is.
+func (p *partFile) close(resumable bool) (kept string) {
 	defer p.f.Close()
-	if p.path == "" {
-		return ""
-	}
-	partial := partialPath(dest)
 	if resumable && p.size > 0 {
-		if p.path == partial {
-			return partial
-		}
-		// Of two that were interrupted, the larger one is worth more.
-		if old, st, err := lockPartial(partial); err == nil {
-			defer old.Close()
-			if st.Size() < p.size {
-				_ = os.Remove(partial)
-			}
-		}
-		if moveNew(p.path, partial) == nil {
-			return partial
-		}
+		return p.path
 	}
-	_ = os.Remove(p.path)
+	if p.path != "" {
+		_ = os.Remove(p.path)
+	}
 	return ""
 }
 

@@ -164,7 +164,7 @@ func SendText(ctx context.Context, sess *rendezvous.Session, text string) error 
 			continue
 		}
 		if m.Answer.MessageAck != "ok" {
-			return fmt.Errorf("the other side did not accept the message: %q", m.Answer.MessageAck)
+			return fmt.Errorf("the other side did not accept the message: %.200q", m.Answer.MessageAck)
 		}
 		return nil
 	}
@@ -203,10 +203,10 @@ func Send(ctx context.Context, sess *rendezvous.Session, src *Source, opts SendO
 		ans = m.Answer
 	}
 	if ans.FileAck != "ok" {
-		return fmt.Errorf("the other side did not accept the transfer: %q", ans.FileAck)
+		return fmt.Errorf("the other side did not accept the transfer: %.200q", ans.FileAck)
 	}
 
-	pipe, err := tr.Connect(ctx)
+	pipe, err := connect(ctx, sess, tr)
 	if err != nil {
 		return err
 	}
@@ -215,7 +215,7 @@ func Send(ctx context.Context, sess *rendezvous.Session, src *Source, opts SendO
 	fmt.Fprintf(opts.Status, "Sending to %s...\n", pipe.RemoteAddr())
 
 	hasher := sha256.New()
-	offset, err := resumeFrom(src, ans.Resume, hasher, pipe)
+	offset, err := resumeFrom(ctx, src, ans.Resume, hasher, pipe)
 	if err != nil {
 		return err
 	}
@@ -234,7 +234,7 @@ func Send(ctx context.Context, sess *rendezvous.Session, src *Source, opts SendO
 		return fmt.Errorf("the other side did not confirm the transfer: %w", err)
 	}
 	if a.Ack != "ok" {
-		return fmt.Errorf("the other side reports a failure: %q", a.Ack)
+		return fmt.Errorf("the other side reports a failure: %.200q", a.Ack)
 	}
 	if a.SHA256 != "" && a.SHA256 != hex.EncodeToString(hasher.Sum(nil)) {
 		return errors.New("the other side received something different: the checksums don't match")
@@ -244,7 +244,7 @@ func Send(ctx context.Context, sess *rendezvous.Session, src *Source, opts SendO
 
 // resumeFrom answers a request to resume and returns the offset to send from.
 // The part it skips goes through hasher, which must cover the whole file.
-func resumeFrom(src *Source, req *resume, hasher hash.Hash, pipe *transit.RecordPipe) (int64, error) {
+func resumeFrom(ctx context.Context, src *Source, req *resume, hasher hash.Hash, pipe *transit.RecordPipe) (int64, error) {
 	if req == nil {
 		return 0, nil
 	}
@@ -253,7 +253,7 @@ func resumeFrom(src *Source, req *resume, hasher hash.Hash, pipe *transit.Record
 	}
 	match := false
 	if req.Offset > 0 && req.Offset <= src.size {
-		if _, err := io.CopyN(hasher, src.file, req.Offset); err != nil {
+		if _, err := io.CopyN(hasher, ctxReader{ctx, src.file}, req.Offset); err != nil {
 			return 0, fmt.Errorf("reading the source: %w", err)
 		}
 		match = req.SHA256 == hex.EncodeToString(hasher.Sum(nil))

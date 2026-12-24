@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -270,11 +271,45 @@ func TestRelayCannotFillMemory(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("the client stopped reading, so it held on to these messages")
 	}
+	if n := heapMiB(); n > 40 {
+		t.Errorf("%d MiB in use", n)
+	}
+}
+
+func heapMiB() uint64 {
 	runtime.GC()
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
-	if m.HeapAlloc > 40<<20 {
-		t.Errorf("%d MiB in use", m.HeapAlloc>>20)
+	return m.HeapAlloc >> 20
+}
+
+// TestManySmallMessages: it is not only what they contain that takes up memory.
+func TestManySmallMessages(t *testing.T) {
+	const total = 300_000
+	var sent atomic.Int32
+	padding := strings.Repeat("a", 200)
+	url := fakeServer(t, func(ctx context.Context, c *websocket.Conn) {
+		say(ctx, c, `{"type":"welcome","welcome":{}}`)
+		say(ctx, c, `{"type":"claimed","mailbox":"m"}`)
+		for i := range total {
+			say(ctx, c, fmt.Sprintf(`{"type":"message","side":"x","phase":"%d%s","body":""}`, i, padding))
+			sent.Add(1)
+		}
+	})
+	ctx := testContext(t)
+	s, err := rendezvous.NewSessionWithCode(ctx, url, appID, "1-a-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(ctx, "")
+	for last := int32(-1); last != sent.Load(); time.Sleep(500 * time.Millisecond) {
+		last = sent.Load()
+	}
+	if n := sent.Load(); n == total {
+		t.Error("the client never stops reading")
+	}
+	if n := heapMiB(); n > 60 {
+		t.Errorf("%d MiB in use", n)
 	}
 }
 

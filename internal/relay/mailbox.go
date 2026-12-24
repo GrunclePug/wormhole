@@ -37,7 +37,7 @@ type limits struct {
 	mailboxes int
 	mailbox   int   // bytes stored in one mailbox
 	stored    int   // bytes stored in all of them
-	reading   int64 // bytes of unfinished messages from all clients
+	reading   int64 // bytes of unfinished requests from all clients
 }
 
 var defaultLimits = limits{
@@ -90,11 +90,12 @@ type mailbox struct {
 type entry []byte
 
 // client is one WebSocket connection. Its fields are guarded by
-// mailboxServer.mu, except for the first three.
+// mailboxServer.mu, except for the first four.
 type client struct {
-	conn   *websocket.Conn
-	cancel context.CancelFunc // ends the connection
-	wake   chan struct{}      // there may be something to deliver
+	conn    *websocket.Conn
+	cancel  context.CancelFunc // ends the connection
+	wake    chan struct{}      // there may be something to deliver
+	reading int64              // what its current request adds to mailboxServer.reading
 
 	app, side string
 	nameplate string
@@ -135,6 +136,7 @@ func (s *mailboxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	c := &client{conn: conn, cancel: cancel, wake: make(chan struct{}, 1)}
 	defer s.disconnect(c)
+	defer s.doneReading(c)
 
 	if c.send(ctx, map[string]any{"type": "welcome", "welcome": map[string]any{}}) != nil {
 		return
@@ -145,13 +147,19 @@ func (s *mailboxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	for {
-		data, err := s.read(ctx, conn)
+		s.doneReading(c)
+		data, err := s.read(ctx, c)
 		if err != nil {
 			return
 		}
 		var req request
 		if err := json.Unmarshal(data, &req); err != nil {
 			conn.Close(websocket.StatusUnsupportedData, "malformed message")
+			return
+		}
+		data = nil
+		if req.tooLong() { // too long to repeat in a reply, even
+			conn.Close(websocket.StatusUnsupportedData, "identifier too long")
 			return
 		}
 		if c.send(ctx, map[string]any{"type": "ack", "id": req.ID}) != nil {
@@ -170,15 +178,14 @@ func (s *mailboxServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // read returns the next message. What it reads counts towards limits.reading
-// until the message is complete, or a few slow clients could fill the memory.
-func (s *mailboxServer) read(ctx context.Context, conn *websocket.Conn) ([]byte, error) {
-	_, r, err := conn.Reader(ctx)
+// until c has its reply. Otherwise a few clients could fill the memory, by being
+// slow to send or to receive.
+func (s *mailboxServer) read(ctx context.Context, c *client) ([]byte, error) {
+	_, r, err := c.conn.Reader(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var data []byte
-	counted := int64(0)
-	defer func() { s.reading.Add(-counted) }()
 	for chunk := make([]byte, chunkSize); ; {
 		n, err := r.Read(chunk)
 		data = append(data, chunk[:n]...)
@@ -189,12 +196,17 @@ func (s *mailboxServer) read(ctx context.Context, conn *websocket.Conn) ([]byte,
 			return nil, err
 		}
 		if len(data) > freeFrame {
-			counted += int64(n)
+			c.reading += int64(n)
 			if s.reading.Add(int64(n)) > s.limits.reading {
 				return nil, errFull
 			}
 		}
 	}
+}
+
+func (s *mailboxServer) doneReading(c *client) {
+	s.reading.Add(-c.reading)
+	c.reading = 0
 }
 
 func (c *client) send(ctx context.Context, v any) error {
@@ -234,13 +246,13 @@ type request struct {
 	Ping      json.RawMessage `json:"ping,omitempty"`
 }
 
-func (s *mailboxServer) handle(c *client, req request) (map[string]any, error) {
-	for _, id := range []string{req.AppID, req.Side, req.Nameplate, req.Mailbox, req.Phase, string(req.ID), string(req.Ping)} {
-		if len(id) > maxID {
-			return nil, errors.New("identifier too long")
-		}
-	}
+// tooLong tells whether anything but the body is.
+func (r *request) tooLong() bool {
+	return max(len(r.Type), len(r.ID), len(r.AppID), len(r.Side), len(r.Nameplate),
+		len(r.Mailbox), len(r.Phase), len(r.Ping)) > maxID
+}
 
+func (s *mailboxServer) handle(c *client, req request) (map[string]any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.prune()
@@ -454,9 +466,6 @@ func (s *mailboxServer) evictLargest() {
 			largest, size = k, box.size
 		}
 	}
-	for _, l := range s.mailboxes[largest].listeners {
-		l.cancel() // or they would wait for messages that never come
-	}
 	s.deleteMailbox(largest)
 }
 
@@ -526,10 +535,13 @@ func (s *mailboxServer) unlisten(c *client) {
 	c.box = nil
 }
 
+// deleteMailbox also disconnects whoever still listens. They would wait for
+// messages that never come, or hold on to one that no longer counts as stored.
 func (s *mailboxServer) deleteMailbox(k key) {
 	box := s.mailboxes[k]
 	for _, l := range slices.Clone(box.listeners) {
 		s.unlisten(l)
+		l.cancel()
 	}
 	s.stored -= box.size
 	delete(s.mailboxes, k)

@@ -75,7 +75,7 @@ func awaitOffer(ctx context.Context, sess *rendezvous.Session) (*offer, []transi
 			return nil, nil, err
 		}
 		if m.Transit != nil && len(hints) < maxHintMessages {
-			hints = append(hints, *m.Transit)
+			hints = append(hints, m.Transit.Trim())
 		}
 		if m.Offer != nil {
 			return m.Offer, hints, nil
@@ -115,7 +115,8 @@ func (r *receiver) status(format string, args ...any) {
 // destination is where an offer goes.
 type destination struct {
 	path    string
-	replace bool // the user agreed to replace the file there
+	replace bool        // the user agreed to replace the file there
+	mode    os.FileMode // of that file
 }
 
 // permit works out where to put what the peer calls name, and gets the user's
@@ -145,7 +146,9 @@ func (r *receiver) permit(ctx context.Context, name, what string, size uint64, i
 	if err := checkSpace(dir, size); err != nil {
 		return dest, err
 	}
-	dest.replace = exists
+	if exists {
+		dest.replace, dest.mode = true, st.Mode().Perm()
+	}
 
 	if r.opts.Accept {
 		r.status("Receiving %s into %q.", what, dest.path)
@@ -184,7 +187,7 @@ func (r *receiver) resolve(name string, isDir bool) (dest destination, named boo
 	base := path.Base(name)
 	if name == "" || base == "." || base == ".." || base == "/" || len(base) > maxName ||
 		safe.Line(base) != base || strings.Contains(base, "\t") {
-		return dest, false, fmt.Errorf("%w: the sender's name for it, %q, is not usable; choose one with -o", ErrRejected, name)
+		return dest, false, fmt.Errorf("%w: the sender's name for it, %.*q, is not usable; choose one with -o", ErrRejected, maxName, name)
 	}
 	return destination{path: filepath.Join(out, base)}, false, nil
 }
@@ -210,7 +213,7 @@ func (r *receiver) connect(ctx context.Context, res *resume) (*transit.RecordPip
 	if err := send(ctx, r.sess, message{Answer: &answer{FileAck: "ok", Resume: res}}); err != nil {
 		return nil, err
 	}
-	pipe, err := tr.Connect(ctx)
+	pipe, err := connect(ctx, r.sess, tr)
 	if err != nil {
 		return nil, err
 	}
@@ -254,19 +257,23 @@ func (r *receiver) file(ctx context.Context, off *fileOffer) (err error) {
 	if r.opts.Stdout != nil {
 		return r.toStdout(ctx, off.Filesize)
 	}
-	what := fmt.Sprintf("file %q (%s)", off.Filename, FormatBytes(off.Filesize))
+	what := fmt.Sprintf("file %.*q (%s)", maxName, off.Filename, FormatBytes(off.Filesize))
 	dest, err := r.permit(ctx, off.Filename, what, uint64(off.Filesize), false)
 	if err != nil {
 		return err
 	}
 
-	part, res, err := r.openPart(ctx, dest.path, off)
+	part, res, err := r.openPart(ctx, dest, off)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if kept := part.close(dest.path, off.Resumable); kept != "" {
+		switch kept := part.close(off.Resumable); kept {
+		case "":
+		case partialPath(dest.path):
 			r.status("Kept what arrived in %q. Use --resume to continue.", kept)
+		default:
+			r.status("Kept what arrived in %q. To continue, rename it to %q and use --resume.", kept, partialPath(dest.path))
 		}
 	}()
 
@@ -287,7 +294,7 @@ func (r *receiver) file(ctx context.Context, off *fileOffer) (err error) {
 		} else {
 			// Keep it. It may belong to another file.
 			r.status("%q is not the start of the offered file. Starting over.", part.path)
-			fresh, err := createPart(dest.path)
+			fresh, err := createPart(dest)
 			if err != nil {
 				return err
 			}
@@ -302,15 +309,12 @@ func (r *receiver) file(ctx context.Context, off *fileOffer) (err error) {
 		return err
 	}
 	r.status("Saved %q.", dest.path)
-	if left := partialPath(dest.path); exists(left) {
-		r.status("There is still a partial file from an earlier transfer, %q. Delete it if you don't need it.", left)
-	}
 	return confirm(pipe, part.hasher)
 }
 
 // openPart opens the file to receive into. When resuming, that is the partial
 // file from last time, and the result asks the sender to skip that part.
-func (r *receiver) openPart(ctx context.Context, dest string, off *fileOffer) (*partFile, *resume, error) {
+func (r *receiver) openPart(ctx context.Context, dest destination, off *fileOffer) (*partFile, *resume, error) {
 	if r.opts.Resume && !off.Resumable {
 		r.status("The sender can't resume transfers. Starting over.")
 	} else if r.opts.Resume {
@@ -325,6 +329,8 @@ func (r *receiver) openPart(ctx context.Context, dest string, off *fileOffer) (*
 			err = errors.New("there is no partial file to resume from")
 		}
 		r.status("Starting over: %v.", err)
+	} else if partial := partialPath(dest.path); off.Resumable && exists(partial) {
+		r.status("Another transfer left %q, or is still using it. To continue an interrupted one, use --resume.", partial)
 	}
 	p, err := createPart(dest)
 	return p, nil, err
@@ -332,12 +338,12 @@ func (r *receiver) openPart(ctx context.Context, dest string, off *fileOffer) (*
 
 func (r *receiver) directory(ctx context.Context, off *directoryOffer) (err error) {
 	if !strings.HasPrefix(off.Mode, "zipfile") || off.Zipsize < 0 || off.Numbytes < 0 || off.Numfiles < 0 {
-		return fmt.Errorf("the other side offers a directory in a form this version doesn't know (%q)", off.Mode)
+		return fmt.Errorf("the other side offers a directory in a form this version doesn't know (%.50q)", off.Mode)
 	}
 	if r.opts.Stdout != nil {
 		return r.toStdout(ctx, off.Zipsize)
 	}
-	what := fmt.Sprintf("directory %q (%d files, %s, %s packed)",
+	what := fmt.Sprintf("directory %.*q (%d files, %s, %s packed)", maxName,
 		off.Dirname, off.Numfiles, FormatBytes(off.Numbytes), FormatBytes(off.Zipsize))
 	dest, err := r.permit(ctx, off.Dirname, what, uint64(off.Numbytes)+uint64(off.Zipsize), true)
 	if err != nil {

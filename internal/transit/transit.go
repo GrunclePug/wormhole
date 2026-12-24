@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"time"
 )
@@ -121,6 +122,7 @@ func (t *Transit) AddPeerHints(msg Hints) {
 	for _, raw := range msg.Hints {
 		var h hint
 		if json.Unmarshal(raw, &h) == nil && len(t.peer) < maxHints {
+			h.Hints = slices.Clone(h.Hints[:min(len(h.Hints), maxHints)])
 			t.peer = append(t.peer, h)
 		}
 	}

@@ -24,11 +24,17 @@ type member struct {
 	gone bool // the server ended the connection
 }
 
-func join(t *testing.T, s *mailboxServer, side, nameplate string) *member {
+func newMember(t *testing.T, s *mailboxServer, side string) *member {
 	t.Helper()
 	m := &member{t: t, s: s, client: &client{wake: make(chan struct{}, 1)}}
 	m.cancel = func() { m.gone = true }
 	m.must(request{Type: "bind", AppID: "app", Side: side})
+	return m
+}
+
+func join(t *testing.T, s *mailboxServer, side, nameplate string) *member {
+	t.Helper()
+	m := newMember(t, s, side)
 	reply := m.must(request{Type: "claim", Nameplate: nameplate})
 	m.must(request{Type: "open", Mailbox: reply["mailbox"].(string)})
 	return m
@@ -98,6 +104,20 @@ func TestOneClientCannotFillTheRelay(t *testing.T) {
 	s.check(t)
 }
 
+// TestClosedMailboxLetsGo: a side can be connected twice, and close the mailbox
+// on one of its connections. The other could go on receiving a message that no
+// longer counted, so any number of those fitted into the relay.
+func TestClosedMailboxLetsGo(t *testing.T) {
+	s := newMailboxServer()
+	a, again := join(t, s, "a", "1"), join(t, s, "a", "1")
+	a.add("x", 1000)
+	a.must(request{Type: "close"})
+	if len(s.mailboxes) != 0 || !again.gone {
+		t.Errorf("%d mailboxes, disconnected: %v", len(s.mailboxes), again.gone)
+	}
+	s.check(t)
+}
+
 func TestNumberOfMailboxesIsLimited(t *testing.T) {
 	s := newMailboxServer()
 	s.limits.mailboxes = 1
@@ -155,8 +175,7 @@ func TestTrimKeepsWhatAnyoneNeeds(t *testing.T) {
 // join2 is for a side that comes back, which only opens the mailbox.
 func join2(t *testing.T, s *mailboxServer, side, mailbox string) *member {
 	t.Helper()
-	m := &member{t: t, s: s, client: &client{wake: make(chan struct{}, 1)}}
-	m.must(request{Type: "bind", AppID: "app", Side: side})
+	m := newMember(t, s, side)
 	m.must(request{Type: "open", Mailbox: mailbox})
 	return m
 }
@@ -214,6 +233,43 @@ func TestUnfinishedMessages(t *testing.T) {
 	}
 	if n := s.reading.Load(); n > s.limits.reading {
 		t.Errorf("%d bytes held", n)
+	}
+}
+
+// TestDeafClient: a request used to stop counting once it had arrived, though
+// it stayed in memory for as long as the client didn't take the reply.
+func TestDeafClient(t *testing.T) {
+	s := newMailboxServer()
+	srv := httptest.NewServer(s)
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	const size = 10 << 20 // more than fits into the socket's buffers
+	for _, m := range []string{
+		`{"type":"bind","appid":"a","side":"s"}`,
+		`{"type":"open","mailbox":"m"}`,
+		`{"type":"add","phase":"0","body":"` + strings.Repeat("0", size) + `"}`, // comes back
+		`{"type":"add","phase":"1","body":"` + strings.Repeat("0", size) + `"}`,
+	} {
+		if err := c.Write(ctx, websocket.MessageText, []byte(m)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond) // for the reply to get in line
+	}
+	if n := s.reading.Load(); n < size-freeFrame {
+		t.Errorf("%d bytes count", n)
+	}
+	c.CloseNow()
+	for s.clients.Load() > 0 && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	if n := s.reading.Load(); n != 0 {
+		t.Errorf("%d bytes still count after the client left", n)
 	}
 }
 

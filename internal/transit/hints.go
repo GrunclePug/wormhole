@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -46,6 +47,11 @@ func (h hint) usable() bool {
 type Hints struct {
 	Abilities []ability         `json:"abilities-v1"`
 	Hints     []json.RawMessage `json:"hints-v1"`
+}
+
+// Trim returns a copy of h to keep, which has no more hints than we act on.
+func (h Hints) Trim() Hints {
+	return Hints{Hints: slices.Clone(h.Hints[:min(len(h.Hints), maxHints)])}
 }
 
 // CheckRelay reports what is wrong with a relay address, if anything.

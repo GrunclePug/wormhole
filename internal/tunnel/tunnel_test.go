@@ -3,13 +3,16 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/grunclepug/wormhole/internal/relay/relaytest"
@@ -302,7 +305,7 @@ func TestConnectionLimit(t *testing.T) {
 	})
 	go host.Forward(ctx, addr, io.Discard)
 
-	const total = maxStreams + 100
+	const total = maxConns + 100
 	streams := make(chan *yamux.Stream, total)
 	go func() {
 		for range total {
@@ -315,11 +318,11 @@ func TestConnectionLimit(t *testing.T) {
 		}
 	}()
 	var opened []*yamux.Stream
-	for len(opened) < maxStreams {
+	for len(opened) < maxConns {
 		opened = append(opened, <-streams)
 	}
 	time.Sleep(200 * time.Millisecond)
-	if n := most.Load(); n > maxStreams {
+	if n := most.Load(); n > maxConns {
 		t.Errorf("%d connections at once", n)
 	}
 	// The rest must get their turn.
@@ -337,16 +340,138 @@ func TestConnectionLimit(t *testing.T) {
 	}
 }
 
-// TestLostLine: only a peer that hangs up has left.
-func TestLostLine(t *testing.T) {
-	ctx := testContext(t)
+// frame builds a yamux frame.
+func frame(kind byte, flags uint16, id, length uint32) []byte {
+	b := binary.BigEndian.AppendUint16([]byte{0, kind}, flags)
+	b = binary.BigEndian.AppendUint32(b, id)
+	return binary.BigEndian.AppendUint32(b, length)
+}
+
+const (
+	flagSYN = 1
+	flagRST = 8
+)
+
+// attack connects to a host that forwards to addr, as a client that writes
+// whatever it likes.
+func attack(t *testing.T, ctx context.Context, addr string) (*Tunnel, io.Writer, chan error) {
+	t.Helper()
 	host, client := connectPair(t, ctx)
 	done := make(chan error, 1)
-	go func() { done <- client.Forward(ctx, "127.0.0.1:1", io.Discard) }()
-	host.line.Write([]byte("not what yamux expects"))
-	if err := waitFor(t, "the client", done); !errors.Is(err, errLost) {
+	go func() { done <- host.Forward(ctx, addr, io.Discard) }()
+	return host, client.line.ReadWriteCloser, done
+}
+
+// TestResetStreams: resetting a stream makes yamux forget it at once. Its
+// connection has to end too, even if the target has nothing to say. Otherwise a
+// client could make the host open any number of those.
+func TestResetStreams(t *testing.T) {
+	ctx := testContext(t)
+	host, conn, _ := attack(t, ctx, target(t, func(*net.TCPConn) { <-ctx.Done() }))
+	await := func(want int32) {
+		t.Helper()
+		for host.open.Load() != want || host.mux.NumStreams() != int(want) {
+			if ctx.Err() != nil {
+				t.Fatalf("%d connections and %d streams, not %d", host.open.Load(), host.mux.NumStreams(), want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	const streams = 100
+	for i := range uint32(streams) {
+		conn.Write(append(frame(frameData, flagSYN, 2*i+1, 2), 0, 0)) // an empty request
+	}
+	await(streams)
+	time.Sleep(50 * time.Millisecond) // for the requests to arrive
+	for i := range uint32(streams) {
+		conn.Write(frame(frameData, flagRST, 2*i+1, 0))
+	}
+	await(0)
+}
+
+// TestPingFlood: every ping used to cost a goroutine for up to three minutes.
+func TestPingFlood(t *testing.T) {
+	ctx := testContext(t)
+	_, conn, done := attack(t, ctx, "127.0.0.1:1")
+	flood := bytes.Repeat(frame(framePing, flagSYN, 0, 7), 5000)
+	go func() {
+		for ctx.Err() == nil {
+			if _, err := conn.Write(flood); err != nil {
+				return
+			}
+		}
+	}()
+	if err := waitFor(t, "the host", done); !errors.Is(err, errPings) {
 		t.Errorf("got %v", err)
 	}
+}
+
+// TestScan feeds the same frames in pieces of every size.
+func TestScan(t *testing.T) {
+	data := slices.Concat(
+		frame(frameData, 0, 1, 30), bytes.Repeat([]byte{0, framePing}, 15), // not a header
+		frame(1, 0, 1, 1<<30), // a window update has a length, but no data
+		frame(framePing, flagSYN, 0, 1),
+		frame(frameData, 0, 1, 0),
+		frame(frameGoAway, 0, 0, 0),
+	)
+	for size := 1; size <= len(data); size++ {
+		l := &line{}
+		for piece := range slices.Chunk(data, size) {
+			if l.goodbye {
+				t.Fatalf("pieces of %d: goodbye before the end", size)
+			}
+			if err := l.scan(piece); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !l.goodbye || l.pings != 1 || l.have != 0 || l.skip != 0 {
+			t.Errorf("pieces of %d: %+v", size, l)
+		}
+	}
+}
+
+// TestLostLine: only a peer that says goodbye has left.
+func TestLostLine(t *testing.T) {
+	for name, breakIt := range map[string]func(host *Tunnel){
+		"garbage": func(h *Tunnel) { h.line.Write([]byte("not what yamux expects")) },
+		"cut":     func(h *Tunnel) { h.line.Close() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			host, client := connectPair(t, ctx)
+			done := make(chan error, 1)
+			go func() { done <- client.Forward(ctx, "127.0.0.1:1", io.Discard) }()
+			breakIt(host)
+			if err := waitFor(t, "the client", done); !errors.Is(err, errLost) {
+				t.Errorf("got %v", err)
+			}
+		})
+	}
+}
+
+// TestGoneAfterHalfClose: the target has to notice when the program at the
+// other end is gone, even if that had finished its request.
+func TestGoneAfterHalfClose(t *testing.T) {
+	ctx := testContext(t)
+	ended := make(chan error, 1)
+	r := run(t, ctx, ctx, target(t, func(c *net.TCPConn) {
+		io.WriteString(c, "x")
+		io.Copy(io.Discard, c) // until the end of the request
+		for {
+			time.Sleep(10 * time.Millisecond)
+			if _, err := io.WriteString(c, "still here"); err != nil {
+				ended <- nil
+				return
+			}
+		}
+	}))
+	c := dial(t, r.addr)
+	c.CloseWrite()
+	io.ReadFull(c, make([]byte, 1))
+	c.SetLinger(0)
+	c.Close()
+	waitFor(t, "the target", ended)
 }
 
 // TestPipe is what ssh uses: it must end when the server is done, though
@@ -374,6 +499,7 @@ func TestPipe(t *testing.T) {
 
 func TestPipeFailure(t *testing.T) {
 	ctx := testContext(t)
+	quiet := target(t, func(c *net.TCPConn) { io.Copy(io.Discard, c) })
 	host, client := connectPair(t, ctx)
 	go host.Forward(ctx, "127.0.0.1:1", io.Discard)
 	if err := client.Pipe(ctx, strings.NewReader("hello"), io.Discard); !errors.Is(err, errBrokeOff) {
@@ -387,6 +513,13 @@ func TestPipeFailure(t *testing.T) {
 	defer inW.Close()
 	if err := client.Pipe(ctx, in, io.Discard); !errors.Is(err, ErrPeerLeft) {
 		t.Errorf("host stopped: %v", err)
+	}
+
+	// Such as when standard input is a directory.
+	host, client = connectPair(t, ctx)
+	go host.Forward(ctx, quiet, io.Discard)
+	if err := client.Pipe(ctx, iotest.ErrReader(errors.New("unreadable")), io.Discard); err == nil || !strings.Contains(err.Error(), "unreadable") {
+		t.Errorf("input fails: %v", err)
 	}
 }
 

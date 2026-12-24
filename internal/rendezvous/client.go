@@ -35,7 +35,7 @@ const (
 	// until the server gives up on us.
 	writeChunk = 32 << 10
 
-	welcomeTimeout = 10 * time.Second
+	connectTimeout = 30 * time.Second // including the server's welcome
 	closeTimeout   = 2 * time.Second
 )
 
@@ -84,7 +84,9 @@ func newClient(relayURL, appID string) *client {
 
 // connect dials the server, waits for its welcome and binds our side.
 func (c *client) connect(ctx context.Context) error {
-	conn, _, err := websocket.Dial(ctx, c.relayURL, nil)
+	waitCtx, stop := context.WithTimeout(ctx, connectTimeout)
+	defer stop()
+	conn, _, err := websocket.Dial(waitCtx, c.relayURL, nil)
 	if err != nil {
 		return fmt.Errorf("connecting to relay %s: %w", c.relayURL, err)
 	}
@@ -97,8 +99,6 @@ func (c *client) connect(ctx context.Context) error {
 	c.cancel = cancel
 	go c.readLoop(runCtx)
 
-	waitCtx, stop := context.WithTimeout(ctx, welcomeTimeout)
-	defer stop()
 	if err := c.await(waitCtx, func() bool { return c.welcomed }); err != nil {
 		c.abort()
 		if waitCtx.Err() != nil && ctx.Err() == nil {
@@ -217,7 +217,7 @@ func (c *client) handle(msg serverMsg) {
 		}
 		// A welcome with an error means the server refuses to serve us.
 		if json.Unmarshal(msg.Welcome, &w) == nil && w.Error != "" {
-			c.err = fmt.Errorf("the relay refused the connection: %q", w.Error)
+			c.err = fmt.Errorf("the relay refused the connection: %.200q", w.Error)
 			return
 		}
 		c.welcomed = true
@@ -249,7 +249,7 @@ func relayError(reason string) error {
 	if reason == "crowded" {
 		return errors.New("the relay says two others are already using this code; start again with a new one")
 	}
-	return fmt.Errorf("the relay reported an error: %q", reason)
+	return fmt.Errorf("the relay reported an error: %.200q", reason)
 }
 
 func (c *client) allocate(ctx context.Context) (string, error) {

@@ -56,6 +56,8 @@ func (s *Server) Serve(ctx context.Context) error {
 	httpServer := &http.Server{
 		Handler:           newMailboxServer(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       10 * time.Second,
+		MaxHeaderBytes:    8 << 10,
 		// Shutdown leaves WebSockets alone, so tie them to ctx instead.
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}

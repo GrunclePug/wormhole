@@ -203,7 +203,7 @@ func receive(ctx context.Context, sess *rendezvous.Session, out chan<- string) e
 			return fmt.Errorf("the other side sent something unexpected: %w", err)
 		}
 		if m.Error != nil {
-			return fmt.Errorf("the other side gave up: %q", *m.Error)
+			return fmt.Errorf("the other side gave up: %.200q", *m.Error)
 		}
 		switch m.Type {
 		case typeLeave:

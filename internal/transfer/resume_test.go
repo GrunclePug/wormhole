@@ -3,12 +3,19 @@ package transfer
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/grunclepug/wormhole/internal/rendezvous"
+	"github.com/grunclepug/wormhole/internal/transit"
 )
 
 func TestResume(t *testing.T) {
@@ -53,11 +60,13 @@ func TestResume(t *testing.T) {
 	}
 }
 
-// TestOnePartialFile checks what two transfers of the same name do to the
-// partial file, which only one of them can have.
+// TestOnePartialFile checks what several transfers of the same name do to the
+// partial file, which only one of them can have. The others used to replace it
+// if they had more, whatever was in it.
 func TestOnePartialFile(t *testing.T) {
 	dir := t.TempDir()
-	dest := filepath.Join(dir, "f")
+	dest := destination{path: filepath.Join(dir, "f")}
+	partial := dest.path + partialSuffix
 	start := func(contents string) *partFile {
 		t.Helper()
 		p, err := createPart(dest)
@@ -72,32 +81,105 @@ func TestOnePartialFile(t *testing.T) {
 	if _, err := resumePart(t.Context(), dest, 100); err == nil {
 		t.Error("resumed from a file that is in use")
 	}
-	if kept := second.close(dest, true); kept != "" {
-		t.Errorf("replaced a file in use: %s", kept)
+	other := second.close(true)
+	if other == "" || other == partial {
+		t.Fatalf("the second one is in %q", other)
 	}
-	first.close(dest, true)
-	check(t, dest+partialSuffix, "first")
+	check(t, other, "second one")
+	if kept := first.close(true); kept != partial {
+		t.Errorf("the first one is in %q", kept)
+	}
+	check(t, partial, "first")
+	for _, end := range []func(*partFile){
+		func(p *partFile) { p.close(false) },
+		func(p *partFile) { p.store(destination{path: filepath.Join(dir, "g")}); p.close(true) },
+	} {
+		end(start("third"))
+		check(t, partial, "first")
+	}
+	if kept := start("").close(true); kept != "" {
+		t.Errorf("kept an empty file, %q", kept)
+	}
 
-	if kept := start("tiny").close(dest, true); kept != "" {
-		t.Error("replaced a larger partial file")
+	// As the user is told to.
+	if err := os.Rename(other, partial); err != nil {
+		t.Fatal(err)
 	}
-	check(t, dest+partialSuffix, "first")
-	if kept := start("larger").close(dest, true); kept != dest+partialSuffix {
-		t.Errorf("kept in %q", kept)
-	}
-	check(t, dest+partialSuffix, "larger")
-
 	p, err := resumePart(t.Context(), dest, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.store(destination{path: dest}); err != nil {
+	if err := p.store(dest); err != nil {
 		t.Fatal(err)
 	}
-	p.close(dest, true)
-	check(t, dest, "larger")
-	if got := list(t, dir); got != "f" {
+	p.close(true)
+	check(t, dest.path, "second one")
+	if got := list(t, dir); got != "f g" {
 		t.Errorf("left behind: %s", got)
+	}
+}
+
+// TestManyTransfersOfOneName: one used to be able to take away the file of
+// another that had just started, which then stored the wrong data.
+func TestManyTransfersOfOneName(t *testing.T) {
+	dir := t.TempDir()
+	dest := destination{path: filepath.Join(dir, "f")}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			for j := range 100 {
+				p, err := createPart(dest)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				want := strings.Repeat("x", j) + strconv.Itoa(i)
+				io.WriteString(p, want)
+				if got, err := os.ReadFile(p.path); string(got) != want {
+					t.Errorf("%q instead of %q, %v", got, want, err)
+				}
+				kept := p.close(j%2 == 0)
+				if kept == "" {
+					continue
+				}
+				if got, err := os.ReadFile(kept); string(got) != want {
+					t.Errorf("kept %q instead of %q, %v", got, want, err)
+				}
+				os.Remove(kept)
+			}
+		})
+	}
+	wg.Wait()
+	if got := list(t, dir); got != "" {
+		t.Errorf("left behind: %s", got)
+	}
+}
+
+// TestUnsuitablePartialFiles: others can put files into a directory such as
+// /tmp, and a link would have us write to its target.
+func TestUnsuitablePartialFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "p")
+	for name, create := range map[string]func() error{
+		"link":      func() error { write(t, filepath.Join(dir, "f"), "x"); return os.Symlink("f", path) },
+		"directory": func() error { return os.Mkdir(path, 0o755) },
+		"pipe":      func() error { return syscall.Mkfifo(path, 0o644) },
+		"nothing":   func() error { return nil },
+	} {
+		if err := create(); err != nil {
+			t.Fatal(err)
+		}
+		if f, _, err := lockPartial(path); err == nil {
+			f.Close()
+			t.Errorf("opened a %s", name)
+		}
+		os.Remove(path)
+	}
+	// Nothing else in the test can belong to someone else.
+	if os.Geteuid() != 0 {
+		if _, _, err := lockPartial("/dev/null"); err == nil {
+			t.Error("opened a file of another user")
+		}
 	}
 }
 
@@ -129,6 +211,26 @@ func TestResumeIgnoresFinishedFiles(t *testing.T) {
 	check(t, filepath.Join(dir, "notes"), "my notes")
 }
 
+// TestAnotherPartialFile: a transfer without --resume leaves it alone, and says
+// what else the user could do. If it fails too, it must say where its own is.
+func TestAnotherPartialFile(t *testing.T) {
+	dir := t.TempDir()
+	partial := filepath.Join(dir, "f"+partialSuffix)
+	write(t, partial, "from another file")
+	var status bytes.Buffer
+	opts := receiveOptions(dir)
+	opts.Status = &status
+	if _, recvErr := exchange(t, brokenOff("contents"), opts); recvErr == nil {
+		t.Fatal("no error")
+	}
+	check(t, partial, "from another file")
+	says := regexp.MustCompile(`(?s)Another transfer left "(.*?)".*Kept what arrived in "(.*?)".* rename it to "(.*?)"`).FindStringSubmatch(status.String())
+	if says == nil || says[1] != partial || says[3] != partial {
+		t.Fatalf("status %q", &status)
+	}
+	check(t, says[2], "cont")
+}
+
 // TestResumeFromOtherClients: a sender that doesn't know about resuming sends
 // the whole file, which used to be added to the partial one.
 func TestResumeFromOtherClients(t *testing.T) {
@@ -142,6 +244,38 @@ func TestResumeFromOtherClients(t *testing.T) {
 	check(t, filepath.Join(dir, "f"), "contents")
 }
 
+// brokenOff offers a file "f" with these contents, but sends only half of it.
+func brokenOff(contents string) func(context.Context, *rendezvous.Session) error {
+	return func(ctx context.Context, s *rendezvous.Session) error {
+		half := len(contents) / 2
+		key, err := transitKey(s)
+		if err != nil {
+			return err
+		}
+		tr, err := transit.New(transit.RoleSender, key, loopback)
+		if err != nil {
+			return err
+		}
+		defer tr.Close()
+		hints := tr.Hints()
+		if err := send(ctx, s, message{
+			Transit: &hints,
+			Offer:   &offer{File: &fileOffer{Filename: "f", Filesize: int64(len(contents)), Resumable: true}},
+		}); err != nil {
+			return err
+		}
+		pipe, err := tr.Connect(ctx)
+		if err != nil {
+			return err
+		}
+		defer pipe.Close()
+		if err := pipe.SendFrom(strings.NewReader(contents), int64(half), func(int64) {}); err != nil {
+			return err
+		}
+		return errors.New("broken off")
+	}
+}
+
 // TestInterruptedTransferCanBeResumed goes through the whole cycle. The
 // partial file used to be deleted on failure, so there was nothing to resume.
 func TestInterruptedTransferCanBeResumed(t *testing.T) {
@@ -149,21 +283,7 @@ func TestInterruptedTransferCanBeResumed(t *testing.T) {
 	want := randomText(1 << 20)
 	write(t, filepath.Join(src, "f"), want)
 
-	// The sender dies part way: it promises the whole file but has a third.
-	sendErr, recvErr := exchange(t, func(ctx context.Context, s *rendezvous.Session) error {
-		tmp, err := tempFile(t.TempDir())
-		if err != nil {
-			return err
-		}
-		defer tmp.Close()
-		io.WriteString(tmp, want[:len(want)/3])
-		rewind(tmp)
-		return Send(ctx, s, &Source{
-			file:  tmp,
-			size:  int64(len(want)),
-			offer: offer{File: &fileOffer{Filename: "f", Filesize: int64(len(want)), Resumable: true}},
-		}, SendOptions{Transit: loopback, Status: io.Discard})
-	}, receiveOptions(dst))
+	sendErr, recvErr := exchange(t, brokenOff(want), receiveOptions(dst))
 	if sendErr == nil || recvErr == nil {
 		t.Fatalf("%v, %v", sendErr, recvErr)
 	}

@@ -7,12 +7,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 
 	"github.com/grunclepug/rig/flexflag"
+	"github.com/grunclepug/rig/tty"
 	"github.com/grunclepug/wormhole/internal/safe"
 )
 
@@ -100,6 +102,9 @@ func (a *app) main(args []string) int {
 			signal.Notify(signals, s)
 		}
 	}
+	// A program that stops reading our output must not end us before we have told
+	// the other side.
+	defer tty.CatchSIGPIPE()()
 	inMenu := len(args) > 0 && args[0] == "menu"
 	go func() {
 		for s := range signals {
@@ -119,6 +124,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 	err := a.dispatch(ctx, args)
 	var usage usageError
 	var exit exitError
+	var path *fs.PathError // unlike a network error
 	switch {
 	case err == nil:
 		return 0
@@ -131,6 +137,8 @@ func (a *app) run(ctx context.Context, args []string) int {
 		return exitSignal + int(why.Signal)
 	case errors.As(err, &exit):
 		return int(exit)
+	case errors.As(err, &path) && path.Err == syscall.EPIPE:
+		return exitSignal + int(syscall.SIGPIPE)
 	}
 	// It may contain something that came from the relay or the other side.
 	fmt.Fprintf(a.err, "wormhole: %s\n", safe.Text(err.Error()))

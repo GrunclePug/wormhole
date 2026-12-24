@@ -419,9 +419,9 @@ func TestTargetAppears(t *testing.T) {
 			}
 			return len(p), nil
 		})
-		_, recvErr := exchange(t, sender, opts)
-		if recvErr == nil {
-			t.Errorf("%s: no error", name)
+		sendErr, recvErr := exchange(t, sender, opts)
+		if sendErr == nil || recvErr == nil {
+			t.Errorf("%s: %v, %v", name, sendErr, recvErr)
 			continue
 		}
 		check(t, filepath.Join(dir, "f"), "mine")
@@ -439,15 +439,123 @@ type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
+// TestReplacingKeepsPermissions: others must not be able to read a private file,
+// not even before it is complete.
 func TestReplacingKeepsPermissions(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "secret")
-	write(t, path, "old")
-	os.Chmod(path, 0o600)
-	if _, err := exchange(t, fileOf(t, "f", []byte("new")), receiveOptions(path)); err != nil {
+	mode := func(path string) os.FileMode {
+		st, err := os.Stat(path)
+		if err != nil {
+			t.Error(err)
+			return 0
+		}
+		return st.Mode().Perm()
+	}
+	for _, old := range []os.FileMode{0o600, 0o640, 0o755} {
+		for _, resume := range []bool{false, true} {
+			path := filepath.Join(t.TempDir(), "f")
+			write(t, path, "old")
+			os.Chmod(path, old)
+			if resume {
+				write(t, partialPath(path), "n")
+			}
+			opts := receiveOptions(path)
+			opts.Resume = resume
+			var during os.FileMode
+			opts.Status = writerFunc(func(p []byte) (int, error) {
+				if strings.HasPrefix(string(p), "Receiving from") {
+					during = mode(partialPath(path))
+				}
+				return len(p), nil
+			})
+			off := offer{File: &fileOffer{Filename: "f", Filesize: 3, Resumable: true}}
+			if _, err := exchange(t, sendOffer(t, off, []byte("new")), opts); err != nil {
+				t.Fatal(err)
+			}
+			check(t, path, "new")
+			if after := mode(path); during != 0o600 || after != old {
+				t.Errorf("%v (resume: %v) becomes %v, and %v on the way", old, resume, after, during)
+			}
+		}
+	}
+}
+
+// TestPeerGivesUpWhileConnecting: it used to take a minute to find out.
+func TestPeerGivesUpWhileConnecting(t *testing.T) {
+	hints := transit.Hints{}
+	name, ok := "f", "ok"
+	for side, run := range map[string]func(ctx context.Context, us, peer *rendezvous.Session) error{
+		"receiver": func(ctx context.Context, us, peer *rendezvous.Session) error {
+			go send(ctx, peer, message{Transit: &hints, Offer: &offer{File: &fileOffer{Filename: name}}})
+			return Receive(ctx, us, receiveOptions(t.TempDir()))
+		},
+		"sender": func(ctx context.Context, us, peer *rendezvous.Session) error {
+			go send(ctx, peer, message{Transit: &hints, Answer: &answer{FileAck: ok}})
+			return fileOf(t, name, nil)(ctx, us)
+		},
+	} {
+		ctx := testContext(t)
+		us, peer := newSessions(t, ctx)
+		time.AfterFunc(300*time.Millisecond, func() { Refuse(ctx, peer, "cancelled") })
+		err := run(ctx, us, peer)
+		if reason := gaveUp(""); !errors.As(err, &reason) || reason != "cancelled" {
+			t.Errorf("%s: %v", side, err)
+		}
+	}
+}
+
+// TestConnectWithoutMailbox: once the hints are there, it isn't needed.
+func TestConnectWithoutMailbox(t *testing.T) {
+	ctx := testContext(t)
+	us, _ := newSessions(t, ctx)
+	key := make([]byte, 32)
+	a, err := transit.New(transit.RoleSender, key, loopback)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
-		t.Errorf("%v, %v", st.Mode(), err)
+	b, err := transit.New(transit.RoleReceiver, key, loopback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.AddPeerHints(b.Hints())
+	us.Close(ctx, "")
+	time.AfterFunc(100*time.Millisecond, func() { b.Connect(ctx) })
+	pipe, err := connect(ctx, us, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipe.Close()
+}
+
+// TestSenderChecksTheConfirmation: the receiver says what it stored.
+func TestSenderChecksTheConfirmation(t *testing.T) {
+	for reply, ok := range map[ack]bool{
+		{Ack: "ok"}:                  true, // from older clients
+		{Ack: "ok", SHA256: "wrong"}: false,
+		{Ack: "disk full"}:           false,
+	} {
+		ctx := testContext(t)
+		us, peer := newSessions(t, ctx)
+		done := make(chan error, 1)
+		go func() { done <- fileOf(t, "f", []byte("x"))(ctx, us) }()
+		_, hints, err := awaitOffer(ctx, peer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := &receiver{sess: peer, hints: hints, opts: receiveOptions("")}
+		pipe, err := r.connect(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pipe.ReceiveRecord(); err != nil {
+			t.Fatal(err)
+		}
+		if err := sendRecord(pipe, reply); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; (err == nil) != ok {
+			t.Errorf("%+v: %v", reply, err)
+		}
+		pipe.Close()
 	}
 }
 

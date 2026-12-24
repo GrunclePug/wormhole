@@ -86,7 +86,8 @@ There is no configuration file. Options can stand before or after other argument
 | | `-o`, `--output-file` | the sender's name for it | Where to store it: a new name, or a directory (`receive`) |
 | | `-y`, `--accept-file` | off | Accept without asking (`receive`) |
 | | `-r`, `--resume` | off | Continue an interrupted transfer (`receive`) |
-| | `-l`, `--listen` | | Port to listen on for a shared port (`tunnel`), or only print messages (`chat`) |
+| | `-l`, `--listen` | | Port or address where this side offers the shared port (`tunnel`) |
+| | `--listen` | off | Only print what the other side sends (`chat`) |
 | | `--stdio` | off | Connect standard input and output to a shared port, once (`tunnel`) |
 | | `--serve` | off | Share this machine's SSH server (`ssh`) |
 | | `--port` | `22` | Port of that SSH server (`ssh --serve`) |
@@ -101,7 +102,7 @@ There is no configuration file. Options can stand before or after other argument
 
 `receive` asks before it stores anything. The sender only suggests a name: it always ends up in the current directory, or the one given with `-o`, and never replaces a file unless you agree or name that file with `-o` yourself. With `-y`, it doesn't ask, and refuses if the name is taken.
 
-If a transfer of a file breaks off, what arrived stays in `<name>.wormhole-part`. Send the file again and receive it with `--resume` to continue from there. This needs this program on both sides. A directory has to start over.
+If a transfer of a file breaks off, what arrived stays in `<name>.wormhole-part`. Send the file again and receive it with `--resume` to continue from there. This needs this program on both sides. Directories and what comes from `send -` have to start over.
 
 ## Tunnels and SSH
 

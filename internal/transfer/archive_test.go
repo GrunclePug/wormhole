@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -140,6 +141,20 @@ func TestUnpackHostileArchives(t *testing.T) {
 	}
 	if _, err := os.Lstat("/tmp/evil-wormhole-test"); err == nil {
 		t.Error("wrote outside of the destination")
+	}
+}
+
+func TestUnpackObeysUmask(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0o027))
+	dest := filepath.Join(t.TempDir(), "dest")
+	data := zipOf(t, entry{"d/", "", 0o777 | fs.ModeDir}, entry{"d/f", "x", 0o666}, entry{"e/f", "x", 0o777})
+	if err := unpackDirectory(t.Context(), bytes.NewReader(data), int64(len(data)), dest, 2, 3); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]fs.FileMode{".": 0o750, "d": 0o750, "d/f": 0o640, "e": 0o750, "e/f": 0o750} {
+		if st, err := os.Stat(filepath.Join(dest, name)); err != nil || st.Mode().Perm() != want {
+			t.Errorf("%s: %v, %v, want %v", name, st.Mode(), err, want)
+		}
 	}
 }
 

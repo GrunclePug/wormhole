@@ -3,6 +3,7 @@ package tunnel
 import (
 	"encoding/binary"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -25,6 +26,9 @@ type stream struct {
 	left    int // of the current chunk
 	readErr error
 	buf     []byte
+
+	finished  atomic.Bool // we have sent our end
+	abandoned func()      // called if the peer closes the stream before that
 }
 
 // Read returns io.EOF after the end, and errBrokeOff if there is none.
@@ -57,6 +61,9 @@ func (s *stream) nextChunk() error {
 	go func() {
 		_, _ = s.Stream.Read(header[:1])
 		_ = s.SetWriteDeadline(time.Unix(1, 0))
+		if s.abandoned != nil && !s.finished.Load() {
+			s.abandoned()
+		}
 	}()
 	return io.EOF
 }
@@ -78,6 +85,7 @@ func (s *stream) Write(p []byte) (int, error) {
 
 // CloseWrite marks the end of what we send.
 func (s *stream) CloseWrite() error {
+	s.finished.Store(true)
 	_, err := s.Stream.Write([]byte{0, 0})
 	return err
 }

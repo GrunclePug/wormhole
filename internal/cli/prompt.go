@@ -57,6 +57,9 @@ func readLine(ctx context.Context, r io.Reader) (string, error) {
 			}
 			line = append(line, one[0])
 		}
+		if err == io.EOF && len(line) > 0 {
+			return strings.TrimSpace(string(line)), nil
+		}
 		if err != nil {
 			return "", err
 		}

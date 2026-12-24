@@ -167,11 +167,28 @@ func TestMailboxRejectsMisuse(t *testing.T) {
 	c.recv("error")
 	c.send(msg{"type": "nonsense"})
 	c.recv("error")
-	c.send(msg{"type": "claim", "nameplate": strings.Repeat("1", 1000)})
-	c.recv("error")
 	c.send(msg{"type": "ping", "ping": 5})
 	if m := c.recv("pong"); m["pong"] != 5.0 {
 		t.Fatalf("pong = %v", m)
+	}
+
+	// None of these may come back, or anyone could have the relay hold them.
+	long := strings.Repeat("1", 1000)
+	for _, m := range []msg{
+		{"type": long},
+		{"type": "ping", "id": long},
+		{"type": "ping", "ping": long},
+		{"type": "claim", "nameplate": long},
+		{"type": "open", "mailbox": long},
+		{"type": "add", "phase": long},
+		{"type": "bind", "appid": long, "side": "a"},
+		{"type": "bind", "appid": "app", "side": long},
+	} {
+		c := connect(t, url, "app", "")
+		c.send(m)
+		if _, data, err := c.conn.Read(t.Context()); websocket.CloseStatus(err) != websocket.StatusUnsupportedData {
+			t.Errorf("%.40v: got %.40q, %v", m, data, err)
+		}
 	}
 }
 

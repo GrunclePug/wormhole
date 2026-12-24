@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"sync"
 	"time"
 
 	"github.com/grunclepug/wormhole/internal/rendezvous"
@@ -94,9 +96,35 @@ func receive(ctx context.Context, sess *rendezvous.Session) (message, error) {
 		return m, fmt.Errorf("the other side sent something unexpected: %w", err)
 	}
 	if m.Error != nil {
-		return m, fmt.Errorf("the other side gave up: %q", *m.Error)
+		return m, gaveUp(*m.Error)
 	}
 	return m, nil
+}
+
+// gaveUp is the peer's reason for ending the transfer.
+type gaveUp string
+
+func (g gaveUp) Error() string { return fmt.Sprintf("the other side gave up: %.200q", string(g)) }
+
+// connect connects tr, unless the peer gives up in the meantime.
+func connect(ctx context.Context, sess *rendezvous.Session, tr *transit.Transit) (*transit.RecordPipe, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	var watch sync.WaitGroup
+	watch.Go(func() {
+		for {
+			_, err := receive(ctx, sess)
+			var reason gaveUp
+			if errors.As(err, &reason) {
+				cancel(reason)
+			}
+			if err != nil {
+				return // without the mailbox, we may still get through
+			}
+		}
+	})
+	defer watch.Wait()
+	defer cancel(nil)
+	return tr.Connect(ctx)
 }
 
 // Refuse tells the peer that we are giving up, so it doesn't wait for more. It
@@ -123,6 +151,9 @@ func sendRecord(pipe *transit.RecordPipe, v any) error {
 
 func receiveRecord(pipe *transit.RecordPipe, v any) error {
 	data, err := pipe.ReceiveRecord()
+	if err == io.EOF {
+		return errors.New("the connection to the other side was lost")
+	}
 	if err != nil {
 		return err
 	}

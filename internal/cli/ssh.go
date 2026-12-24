@@ -100,7 +100,9 @@ func (o *sessionOptions) sshArgs(self, user string) []string {
 		// would vouch for one machine with the key of another.
 		"UserKnownHostsFile=/dev/null",
 		"GlobalKnownHostsFile=/dev/null",
-		"IgnoreUnknown=KnownHostsCommand", // which is new in OpenSSH 8.5
+		// KnownHostsCommand is new in OpenSSH 8.5. Only the first IgnoreUnknown
+		// counts, so this one has to do for the user's configuration too.
+		"IgnoreUnknown=*",
 		"KnownHostsCommand=none",
 		"VerifyHostKeyDNS=no",
 		"StrictHostKeyChecking=ask",

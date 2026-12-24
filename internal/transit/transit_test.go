@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -173,6 +174,64 @@ func TestHintsWeDontUnderstand(t *testing.T) {
 	direct, relays := s.routes()
 	if strings.Join(direct, " ") != "good:1" || strings.Join(relays, " ") != "own:9 relay:2" {
 		t.Fatalf("routes = %v, %v", direct, relays)
+	}
+}
+
+// TestTooManyHints: a few megabytes of hints used to take up hundreds.
+func TestTooManyHints(t *testing.T) {
+	many := func(s string) string { return strings.Repeat(s+",", 1000) + s }
+	relays := `{"type":"relay-v1","hints":[` + many(`{"type":"direct-tcp-v1","hostname":"h","port":1}`) + `]}`
+	var h Hints
+	if err := json.Unmarshal([]byte(`{"hints-v1":[`+many(relays)+`]}`), &h); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.Trim().Hints; len(got) != maxHints || cap(got) > 2*maxHints {
+		t.Errorf("Trim keeps %d hints, with room for %d", len(got), cap(got))
+	}
+	s, _ := newPair(t, Options{Listen: loopback}, Options{Listen: loopback})
+	s.AddPeerHints(h)
+	if len(s.peer) != maxHints {
+		t.Errorf("%d hints", len(s.peer))
+	}
+	for _, p := range s.peer {
+		if len(p.Hints) != maxHints || cap(p.Hints) > 2*maxHints {
+			t.Fatalf("a hint has %d addresses, with room for %d", len(p.Hints), cap(p.Hints))
+		}
+	}
+}
+
+// TestReceiverWaitsForGo: the sender decides which connection to use. The
+// receiver has to drop those it turns down.
+func TestReceiverWaitsForGo(t *testing.T) {
+	_, r := newPair(t, Options{Relay: deadRelay, Listen: loopback}, Options{Relay: deadRelay, Listen: loopback})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	addr := r.listener.Addr().String()
+	connected := connect(ctx, r)
+	var conns []net.Conn
+	for _, last := range []string{"nevermind\n", "", "go\n"} {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+		fmt.Fprintf(c, "transit sender %x ready\n\n%s", r.derive("transit_sender"), last)
+		if err := expect(c, fmt.Sprintf("transit receiver %x ready\n\n", r.derive("transit_receiver"))); err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+	}
+	p := <-connected
+	if p == nil || p.RemoteAddr().String() != conns[2].LocalAddr().String() {
+		t.Fatal("it uses the wrong connection")
+	}
+	defer p.Close()
+	for i, c := range conns[:2] {
+		_, err := c.Read(make([]byte, 1))
+		if e, ok := err.(net.Error); err == nil || ok && e.Timeout() {
+			t.Errorf("connection %d is still open: %v", i, err)
+		}
 	}
 }
 
