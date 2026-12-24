@@ -285,7 +285,7 @@ func TestSSH(t *testing.T) {
 for arg; do
 	case $arg in ProxyCommand=*) proxy=$(printf %s "${arg#ProxyCommand=}" | sed 's/%%/%/g');; esac
 done
-echo "through ssh" | sh -c "$proxy"
+echo "through ssh" | sh -c "exec $proxy"
 exit 7
 `)
 	env.PrependPATH()
@@ -304,7 +304,7 @@ func TestSSHArgs(t *testing.T) {
 		t.Errorf("destination: %q", got)
 	}
 	// Undo what ssh and the shell do, and see whether the arguments survive.
-	proxy := strings.ReplaceAll(strings.TrimPrefix(args[1], "ProxyCommand=exec "), "%%", "%")
+	proxy := strings.ReplaceAll(strings.TrimPrefix(args[1], "ProxyCommand="), "%%", "%")
 	out, err := exec.Command("sh", "-c", "printf '%s\\n' "+proxy).Output()
 	if err != nil {
 		t.Fatal(err)

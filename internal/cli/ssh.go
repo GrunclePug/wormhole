@@ -88,8 +88,8 @@ func (o *sessionOptions) sshArgs(self, user string) []string {
 		proxy = append(proxy, "--silent")
 	}
 	options := []string{
-		// ssh expands % sequences and has a shell run the result.
-		"ProxyCommand=exec " + strings.ReplaceAll(shellJoin(proxy), "%", "%%"),
+		// ssh expands % sequences and has a shell exec the result.
+		"ProxyCommand=" + strings.ReplaceAll(shellJoin(proxy), "%", "%%"),
 		// Every machine would be the same host to ssh. Remembering its key
 		// would vouch for one machine with the key of another.
 		"UserKnownHostsFile=/dev/null",

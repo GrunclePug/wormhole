@@ -87,9 +87,13 @@ func (s *screen) sent(text string) {
 }
 
 func (s *screen) status(text string) {
-	if !s.opts.Silent {
-		fmt.Fprintln(s.opts.Status, text)
+	if s.opts.Silent {
+		return
 	}
+	if s.echoed {
+		text = "\r\x1b[2K" + text // the user may be typing
+	}
+	fmt.Fprintln(s.opts.Status, text)
 }
 
 // Run chats until either side leaves or ctx ends. The user leaves with /quit,

@@ -115,7 +115,11 @@ func (o *sessionOptions) pipeTunnel(ctx context.Context, a *app) error {
 	if err != nil {
 		return err
 	}
-	return t.Pipe(ctx, a.in, a.out)
+	err = t.Pipe(ctx, a.in, a.out)
+	if ctx.Err() != nil {
+		return nil // ssh ends its ProxyCommand with a signal when it is done
+	}
+	return err
 }
 
 // openTunnel turns sess into a tunnel. It closes sess, which has done its job.
