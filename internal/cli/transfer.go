@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -14,16 +15,16 @@ import (
 
 var sendCommand = command{
 	name:     "send",
-	synopsis: []string{"[options] <file or directory>", "[options] -", "[options] --text <message>"},
+	synopsis: []string{"[options] <file or directory>", "[options] -", "[options] --text <message>", "[options] --text -"},
 	summary:  "Send a file, a directory, standard input or a text message",
 	about: `
-With -, it sends its standard input. The other side can be this program or any
-other Magic Wormhole client.`,
+With -, it sends its standard input, as a file or as a text message. The other
+side can be this program or any other Magic Wormhole client.`,
 	setup: func(f *flags) runFunc {
 		var o sessionOptions
 		var text string
 		var qr, quiet bool
-		f.string(&text, "", "message", "send this text", "text")
+		f.string(&text, "", "message", "send this text; - reads it from standard input", "text")
 		o.register(f, rendezvous.DefaultAppID)
 		o.registerWords(f)
 		o.registerZero(f)
@@ -44,15 +45,38 @@ other Magic Wormhole client.`,
 			if err := o.setCode(nil); err != nil {
 				return err
 			}
-			target := ""
 			if text == "" {
-				target = args[0]
+				return o.send(ctx, a, args[0], "", qr, quiet)
 			}
-			return o.send(ctx, a, target, text, qr, quiet)
+			if text == "-" {
+				var err error
+				if text, err = o.readText(ctx, a); err != nil {
+					return err
+				}
+			}
+			if err := transfer.CheckText(text); err != nil {
+				return err
+			}
+			return o.send(ctx, a, "", text, qr, quiet)
 		}
 	},
 }
 
+func (o *sessionOptions) readText(ctx context.Context, a *app) (string, error) {
+	if isTerminal(a.in) {
+		fmt.Fprintln(o.status(a), "Type the message, and press Ctrl+D on an empty line to finish.")
+	}
+	text, err := io.ReadAll(io.LimitReader(interruptible{ctx, a.in}, rendezvous.MaxMessage+1))
+	if err != nil {
+		return "", err
+	}
+	if len(text) == 0 {
+		return "", errors.New("the message is empty")
+	}
+	return string(text), nil
+}
+
+// send sends the text or, if that is empty, the target.
 func (o *sessionOptions) send(ctx context.Context, a *app, target, text string, qr, quiet bool) (err error) {
 	// Find out what can't be sent before anyone gets a code.
 	var src *transfer.Source
@@ -62,7 +86,7 @@ func (o *sessionOptions) send(ctx context.Context, a *app, target, text string, 
 		fmt.Fprintln(o.status(a), "Type what to send, and press Ctrl+D on an empty line to finish.")
 		src, err = transfer.Spool(interruptible{ctx, a.in}, "stdin")
 	case target != "" && target != "-":
-		src, err = transfer.OpenPath(target)
+		src, err = transfer.OpenPath(ctx, target)
 	}
 	if err != nil {
 		return err
@@ -102,7 +126,6 @@ func (o *sessionOptions) send(ctx context.Context, a *app, target, text string, 
 	}
 
 	if err := o.establish(ctx, a, sess); err != nil {
-		transfer.Refuse(ctx, sess, "the sender did not go ahead")
 		return err
 	}
 	if text != "" {
@@ -111,7 +134,6 @@ func (o *sessionOptions) send(ctx context.Context, a *app, target, text string, 
 		if src == nil {
 			s := <-input
 			if s.err != nil {
-				transfer.Refuse(ctx, sess, "the sender could not read its input")
 				return fmt.Errorf("reading standard input: %w", s.err)
 			}
 			src = s.src
@@ -162,7 +184,8 @@ var receiveCommand = command{
 	summary:  "Receive a file, a directory or a text message",
 	about: `
 With -, it writes a file to its standard output, or a directory as a zip file.
-Without a code, it asks for one.`,
+Without a code, it takes the one in the environment variable ` + codeVariable + `,
+or asks for it.`,
 	setup: func(f *flags) runFunc {
 		var o sessionOptions
 		var output string
@@ -180,6 +203,9 @@ Without a code, it asks for one.`,
 			var stdout io.Writer
 			if len(args) > 0 && args[0] == "-" {
 				stdout = a.out
+				if isTerminal(a.out) {
+					stdout = &safe.Writer{W: a.out}
+				}
 				args = args[1:]
 			}
 			if err := o.setCode(args); err != nil {
@@ -191,7 +217,6 @@ Without a code, it asks for one.`,
 			}
 			defer func() { finish(ctx, sess, err) }()
 			if err := o.establish(ctx, a, sess); err != nil {
-				transfer.Refuse(ctx, sess, "the receiver did not go ahead")
 				return err
 			}
 			return transfer.Receive(ctx, sess, transfer.ReceiveOptions{

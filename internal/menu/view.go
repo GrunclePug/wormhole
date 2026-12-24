@@ -79,12 +79,21 @@ func (m *menu) view(width, height int) []string {
 		titles = append(titles, l.item.Title)
 	}
 
-	lines := box(width, bold+cyan, "✦  WORMHOLE  ✦")
-	lines = append(lines, "",
+	const others = 10 // lines that don't hold an item
+	items := here.item.Items
+	var lines []string
+	if height >= others+len(items) {
+		lines = append(box(width, bold+cyan, "✦  WORMHOLE  ✦"), "")
+	}
+	lines = append(lines,
 		line(width, span{bold, " " + strings.Join(titles, " ▸ ")}),
 		line(width, span{dim, " " + here.item.Summary}),
 		"")
-	for i, item := range here.item.Items {
+	// Without the box, there may still not be room for all of them.
+	room := min(max(height-others+4, 1), len(items))
+	first := min(max(here.index-room/2, 0), len(items)-room)
+	for i := first; i < first+room; i++ {
+		item := items[i]
 		title := fmt.Sprintf("[%d] %s", i+1, item.Title)
 		if item.Items != nil {
 			title += " →"

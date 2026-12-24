@@ -37,7 +37,8 @@ vuln:
 clean:
 	rm -rf bin
 
-install: build
+# Not a build as well, which `sudo make install` would do as root.
+install:
 	install -Dm755 bin/$(APP) $(DESTDIR)$(PREFIX)/bin/$(APP)
 
 uninstall:

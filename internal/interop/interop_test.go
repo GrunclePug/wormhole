@@ -183,6 +183,10 @@ func makeSource(t *testing.T) string {
 	put("tree/a.txt", "a", 0o644)
 	put("tree/sub/run.sh", "#!/bin/sh\n", 0o755)
 	put("tree/sub/ünïcode", strings.Repeat("x", 100_000), 0o644)
+	// Without write permission, the contents have to be unpacked first.
+	sub := filepath.Join(dir, "tree/sub")
+	os.Chmod(sub, 0o555)
+	t.Cleanup(func() { os.Chmod(sub, 0o755) })
 	return dir
 }
 
@@ -194,6 +198,7 @@ func testTransfers(t *testing.T, s servers) {
 			for _, name := range []string{"small file.txt", "empty", "big", "tree"} {
 				t.Run(name, func(t *testing.T) {
 					dst := t.TempDir()
+					t.Cleanup(func() { os.Chmod(filepath.Join(dst, "tree/sub"), 0o755) })
 					sent, received := transfer(t, s, sender, receiver, dst, "", []string{filepath.Join(src, name)}, []string{"--accept-file"})
 					if sent.err != nil || received.err != nil {
 						t.Fatalf("sender: %v\n%s\nreceiver: %v\n%s", sent.err, sent.stderr, received.err, received.stderr)

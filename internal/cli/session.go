@@ -8,6 +8,7 @@ import (
 	"io"
 
 	"github.com/grunclepug/wormhole/internal/rendezvous"
+	"github.com/grunclepug/wormhole/internal/transfer"
 	"github.com/grunclepug/wormhole/internal/transit"
 )
 
@@ -63,8 +64,14 @@ func (o *sessionOptions) status(a *app) io.Writer {
 	return a.err
 }
 
-// setCode takes the code from at most one of the places it can come from.
+// setCode takes the code from at most one of the places it can come from, and
+// checks it and the other options.
 func (o *sessionOptions) setCode(args []string) error {
+	if o.transit != "" {
+		if err := transit.CheckRelay(o.transit); err != nil {
+			return usageError{err}
+		}
+	}
 	given := len(args)
 	if o.code != "" {
 		given++
@@ -98,18 +105,21 @@ func (o *sessionOptions) checkCode() error {
 	return nil
 }
 
-// join starts a session with a code from the other side, asking for it if
-// necessary.
+// needCode asks for the code if none was given.
+func (o *sessionOptions) needCode(ctx context.Context, a *app) (err error) {
+	if o.code != "" {
+		return nil
+	}
+	if o.code, err = a.askCode(ctx); err != nil {
+		return err
+	}
+	return o.checkCode()
+}
+
+// join starts a session with a code from the other side.
 func (o *sessionOptions) join(ctx context.Context, a *app) (*rendezvous.Session, error) {
-	if o.code == "" {
-		code, err := a.askCode(ctx)
-		if err != nil {
-			return nil, err
-		}
-		o.code = code
-		if err := o.checkCode(); err != nil {
-			return nil, err
-		}
+	if err := o.needCode(ctx, a); err != nil {
+		return nil, err
 	}
 	o.warnZero(a)
 	sess, err := rendezvous.NewSessionWithCode(ctx, o.relayURL, o.appID, o.code)
@@ -173,14 +183,22 @@ func (o *sessionOptions) establish(ctx context.Context, a *app, sess *rendezvous
 
 var errVerifier = errors.New("the verifiers don't match, so this isn't the right computer")
 
-// finish closes sess in the mood that err calls for.
+// finish closes sess. If it was cut short by err, it tells the other side, which
+// would otherwise keep waiting.
 func finish(ctx context.Context, sess *rendezvous.Session, err error) {
-	mood := rendezvous.MoodHappy
+	if err == nil {
+		sess.Close(ctx, rendezvous.MoodHappy)
+		return
+	}
+	mood, reason := rendezvous.MoodErrory, "something went wrong"
 	switch {
 	case errors.Is(err, errVerifier):
-		mood = rendezvous.MoodScary
-	case err != nil:
-		mood = rendezvous.MoodErrory
+		mood, reason = rendezvous.MoodScary, "the verifiers don't match"
+	case errors.Is(err, transfer.ErrRejected):
+		reason = transfer.ErrRejected.Error()
+	case ctx.Err() != nil:
+		reason = "cancelled"
 	}
+	transfer.Refuse(ctx, sess, reason)
 	sess.Close(ctx, mood)
 }

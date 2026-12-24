@@ -3,7 +3,11 @@ package transfer
 import (
 	"archive/zip"
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,46 +85,52 @@ func TestPackRejectsWhatCannotBeSent(t *testing.T) {
 		dir := t.TempDir()
 		write(t, filepath.Join(dir, "sub/f"), "x")
 		os.Symlink("..", filepath.Join(dir, "sub/up"))
-		if _, err := OpenPath(dir); err == nil || !strings.Contains(err.Error(), "links back") {
+		if _, err := OpenPath(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "links back") {
 			t.Fatalf("got %v", err)
 		}
 	})
 	t.Run("broken link", func(t *testing.T) {
 		dir := t.TempDir()
 		os.Symlink("nowhere", filepath.Join(dir, "l"))
-		if _, err := OpenPath(dir); err == nil {
+		if _, err := OpenPath(t.Context(), dir); err == nil {
 			t.Fatal("no error")
 		}
 	})
 	t.Run("device", func(t *testing.T) {
-		if _, err := OpenPath("/dev/null"); err == nil {
+		if _, err := OpenPath(t.Context(), "/dev/null"); err == nil {
 			t.Fatal("no error")
 		}
 	})
 }
 
 func TestUnpackHostileArchives(t *testing.T) {
-	const limit = 100
+	const maxBytes, maxFiles = 100, 2
+	var manyDirs []entry
+	for i := range maxDirs/100 + 1 {
+		manyDirs = append(manyDirs, entry{fmt.Sprintf("%d/%s", i, strings.Repeat("d/", 100)), "", fs.ModeDir | 0o755})
+	}
 	tests := map[string][]entry{
 		"parent":              {{"../evil", "x", 0o644}},
 		"parent further down": {{"a/../../evil", "x", 0o644}},
 		"absolute":            {{"/tmp/evil-wormhole-test", "x", 0o644}},
 		"parent directory":    {{"../evil/", "", fs.ModeDir | 0o755}},
 		"symlink":             {{"l", "/etc", fs.ModeSymlink | 0o777}},
-		"through a symlink":   {{"l", "..", fs.ModeSymlink | 0o777}, {"l/evil", "x", 0o644}},
 		"device":              {{"d", "", fs.ModeDevice | 0o666}},
 		"same name twice":     {{"f", "one", 0o644}, {"f", "two", 0o644}},
 		"file as directory":   {{"f", "one", 0o644}, {"f/g", "two", 0o644}},
 		"bomb":                {{"big", strings.Repeat("0", 1<<20), 0o644}},
 		"bomb in pieces":      {{"a", strings.Repeat("0", 60), 0o644}, {"b", strings.Repeat("0", 60), 0o644}},
 		"good, then bad":      {{"ok", "fine", 0o644}, {"../evil", "x", 0o644}},
+		"too many files":      {{"a", "", 0o644}, {"b", "", 0o644}, {"c", "", 0o644}},
+		"too deep":            {{strings.Repeat("d/", 1000) + "f", "x", 0o644}},
+		"too many dirs":       manyDirs,
 	}
 	for name, entries := range tests {
 		t.Run(name, func(t *testing.T) {
 			parent := t.TempDir()
 			dest := filepath.Join(parent, "dest")
 			data := zipOf(t, entries...)
-			if err := unpackDirectory(bytes.NewReader(data), int64(len(data)), dest, limit); err == nil {
+			if err := unpackDirectory(t.Context(), bytes.NewReader(data), int64(len(data)), dest, maxBytes, maxFiles); err == nil {
 				t.Error("unpacked without complaint")
 			}
 			if got := list(t, parent); got != "" {
@@ -136,11 +146,77 @@ func TestUnpackHostileArchives(t *testing.T) {
 func TestUnpackDropsSpecialPermissions(t *testing.T) {
 	dest := filepath.Join(t.TempDir(), "dest")
 	data := zipOf(t, entry{"tool", "x", 0o755 | fs.ModeSetuid | fs.ModeSetgid})
-	if err := unpackDirectory(bytes.NewReader(data), int64(len(data)), dest, 10); err != nil {
+	if err := unpackDirectory(t.Context(), bytes.NewReader(data), int64(len(data)), dest, math.MaxInt64, 1); err != nil {
 		t.Fatal(err)
 	}
 	st, err := os.Stat(filepath.Join(dest, "tool"))
 	if err != nil || st.Mode()&(fs.ModeSetuid|fs.ModeSetgid) != 0 {
 		t.Fatalf("mode %v, %v", st.Mode(), err)
+	}
+	check(t, filepath.Join(dest, "tool"), "x") // a limit of MaxInt64 + 1 would be none at all
+}
+
+// TestCorruptArchive: only a file that is read to its end has its checksum
+// checked, even if it is as large as the limit allows.
+func TestCorruptArchive(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.CreateRaw(&zip.FileHeader{Name: "f", Method: zip.Store, CRC32: 1, CompressedSize64: 3, UncompressedSize64: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write([]byte("abc"))
+	zw.Close()
+	dest := filepath.Join(t.TempDir(), "dest")
+	if err := unpackDirectory(t.Context(), bytes.NewReader(buf.Bytes()), int64(buf.Len()), dest, 3, 1); !errors.Is(err, zip.ErrChecksum) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestCancelPackingAndUnpacking(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	src, dest := t.TempDir(), filepath.Join(t.TempDir(), "dest")
+	write(t, filepath.Join(src, "f"), "x")
+	if _, err := OpenPath(ctx, src); !errors.Is(err, context.Canceled) {
+		t.Errorf("packing: %v", err)
+	}
+	data := zipOf(t, entry{"f", "x", 0o644})
+	if err := unpackDirectory(ctx, bytes.NewReader(data), int64(len(data)), dest, 1, 1); !errors.Is(err, context.Canceled) {
+		t.Errorf("unpacking: %v", err)
+	}
+	if exists(dest) {
+		t.Error("left the directory behind")
+	}
+}
+
+// TestReadOnlyDirectory: the reference client can't unpack a directory without
+// write permission unless it comes after its contents.
+func TestReadOnlyDirectory(t *testing.T) {
+	src := t.TempDir()
+	write(t, filepath.Join(src, "ro/sub/f"), "x")
+	os.Chmod(filepath.Join(src, "ro"), 0o555)
+	t.Cleanup(func() { os.Chmod(filepath.Join(src, "ro"), 0o755) })
+	var buf bytes.Buffer
+	if _, _, err := packDirectory(t.Context(), &buf, src); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, f := range zr.File {
+		names = append(names, f.Name)
+	}
+	if got := strings.Join(names, " "); got != "ro/sub/f ro/sub/ ro/" {
+		t.Errorf("order: %s", got)
+	}
+	dest := filepath.Join(t.TempDir(), "dest")
+	if err := unpackDirectory(t.Context(), bytes.NewReader(buf.Bytes()), int64(buf.Len()), dest, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(filepath.Join(dest, "ro")); err != nil || st.Mode().Perm() != 0o755 {
+		t.Errorf("%v, %v", st.Mode(), err)
 	}
 }

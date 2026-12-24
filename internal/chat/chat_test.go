@@ -48,11 +48,16 @@ type side struct {
 }
 
 func start(ctx context.Context, sess *rendezvous.Session, silent, receiveOnly bool) *side {
+	return startWith(ctx, sess, Options{Silent: silent, ReceiveOnly: receiveOnly})
+}
+
+func startWith(ctx context.Context, sess *rendezvous.Session, opts Options) *side {
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	s := &side{in: inW, out: bufio.NewReader(outR), done: make(chan error, 1)}
 	go func() {
-		err := Run(ctx, sess, Options{In: inR, Out: outW, Status: &s.status, Silent: silent, ReceiveOnly: receiveOnly})
+		opts.In, opts.Out, opts.Status = inR, outW, &s.status
+		err := Run(ctx, sess, opts)
 		outW.Close()
 		s.done <- err
 	}()
@@ -79,7 +84,7 @@ func (s *side) wait(t *testing.T) error {
 
 func TestConversation(t *testing.T) {
 	ctx, sa, sb := newSessions(t)
-	a, b := start(ctx, sa, false, false), start(ctx, sb, false, false)
+	a, b := startWith(ctx, sa, Options{Interactive: true}), startWith(ctx, sb, Options{Interactive: true})
 	io.WriteString(a.in, "hello\n\n  \n")
 	a.expect(t, "[you]  hello")
 	b.expect(t, "[peer] hello")
@@ -101,11 +106,13 @@ func TestSilentPipe(t *testing.T) {
 	a, b := start(ctx, sa, true, false), start(ctx, sb, true, true)
 	long := strings.Repeat("x", 100_000) // used to end the chat without a word
 	go func() {
-		io.WriteString(a.in, "one\n\n"+long+"\nlast line, unterminated")
+		io.WriteString(a.in, "one\n\n/quit\nDOS\r\n"+long+"\nlast line, unterminated")
 		a.in.Close()
 	}()
 	b.expect(t, "one")
 	b.expect(t, "")
+	b.expect(t, "/quit") // is only a command when typed
+	b.expect(t, "DOS\r")
 	b.expect(t, long)
 	b.expect(t, "last line, unterminated")
 	if err := errors.Join(a.wait(t), b.wait(t)); err != nil {
@@ -145,5 +152,45 @@ func TestLineTooLong(t *testing.T) {
 	go io.WriteString(a.in, strings.Repeat("x", maxLine+1))
 	if err := a.wait(t); err == nil || !strings.Contains(err.Error(), "longer than") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestInputNotUTF8(t *testing.T) {
+	ctx, sa, _ := newSessions(t)
+	a := start(ctx, sa, true, false)
+	go io.WriteString(a.in, "caf\xe9\n")
+	if err := a.wait(t); err == nil || !strings.Contains(err.Error(), "UTF-8") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// TestPeerLeavesEarly: whoever pipes something in must learn that not all of it
+// arrived.
+func TestPeerLeavesEarly(t *testing.T) {
+	ctx, sa, sb := newSessions(t)
+	a := start(ctx, sa, true, false)
+	if err := leave(ctx, sb); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.wait(t); err == nil || !strings.Contains(err.Error(), "before the end") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestOutputFails(t *testing.T) {
+	ctx, sa, sb := newSessions(t)
+	full := errors.New("disk full")
+	r, w := io.Pipe()
+	r.CloseWithError(full)
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, sb, Options{Out: w, Status: io.Discard, Silent: true, ReceiveOnly: true}) }()
+	a := startWith(ctx, sa, Options{Interactive: true})
+	go io.WriteString(a.in, "hello\n")
+	if err := <-done; !errors.Is(err, full) {
+		t.Fatalf("got %v", err)
+	}
+	a.expect(t, "[you]  hello")
+	if err := a.wait(t); err != nil { // because the other side said goodbye
+		t.Error(err)
 	}
 }

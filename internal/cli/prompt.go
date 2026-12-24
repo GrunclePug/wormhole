@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/grunclepug/rig/tty"
+	"golang.org/x/sys/unix"
 )
 
 func isTerminal(v any) bool {
@@ -71,6 +72,7 @@ func (a *app) ask(ctx context.Context, r io.Reader, question string, byDefault b
 		choices = "(Y/n)"
 	}
 	for {
+		discardTyped(r)
 		fmt.Fprintf(a.err, "%s %s ", question, choices)
 		line, err := readLine(ctx, r)
 		if errors.Is(err, io.EOF) {
@@ -91,6 +93,14 @@ func (a *app) ask(ctx context.Context, r io.Reader, question string, byDefault b
 	}
 }
 
+// discardTyped drops what was typed on a terminal so far. It can't be the
+// answer to a question that wasn't there yet.
+func discardTyped(r io.Reader) {
+	if isTerminal(r) {
+		_ = unix.IoctlSetInt(int(r.(*os.File).Fd()), unix.TCFLSH, unix.TCIFLUSH)
+	}
+}
+
 // askTerminal is ask for when standard input may hold something else.
 func (a *app) askTerminal(ctx context.Context, question string) (bool, error) {
 	if isTerminal(a.in) {
@@ -106,8 +116,15 @@ func (a *app) askTerminal(ctx context.Context, question string) (bool, error) {
 
 func openTerminal() (io.ReadCloser, error) { return os.Open("/dev/tty") }
 
-// askCode asks for the code if none was given.
+// codeVariable is the environment variable that can hold the code. Unlike the
+// arguments of a program, other users can't see it.
+const codeVariable = "WORMHOLE_CODE"
+
+// askCode gets the code from the environment or the user.
 func (a *app) askCode(ctx context.Context) (string, error) {
+	if code := os.Getenv(codeVariable); code != "" {
+		return code, nil
+	}
 	fmt.Fprint(a.err, "Enter the wormhole code: ")
 	code, err := readLine(ctx, a.in)
 	if errors.Is(err, io.EOF) {

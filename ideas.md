@@ -17,7 +17,7 @@ If it breaks off, send it again and continue where it stopped:
 wormhole receive --resume 4-purple-sausages
 ```
 
-`receive` finds what is left of the last attempt in `photo.png.wormhole-part`. The sender first checks that this is the start of the same file, and otherwise starts over.
+`receive` finds what is left of the last attempt in `photo.png.wormhole-part`. The sender first checks that this is the start of the same file, and otherwise sends all of it.
 
 ## Text messages
 
@@ -25,11 +25,15 @@ wormhole receive --resume 4-purple-sausages
 wormhole send --text "the door code is 1234"
 ```
 
-Other users of the machine can see a command line while the command runs. For real secrets, use the clipboard or standard input.
+Other users of the machine can see a command line while the command runs. For real secrets, use the clipboard, or have it ask for the message:
+
+```sh
+wormhole send --text -
+```
 
 ## Pipes
 
-`send -` reads its whole input before it sends anything, because the protocol needs to know the size. It keeps it in a temporary file, so `$TMPDIR` needs enough room.
+`send -` reads its whole input before it sends anything, because the protocol needs to know the size. It keeps it in a temporary file, so `$TMPDIR`, or `/var/tmp` if that isn't set, needs enough room.
 
 ```sh
 # a directory, with owners and links intact

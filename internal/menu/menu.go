@@ -47,6 +47,8 @@ type Terminal struct {
 
 // NewTerminal returns the Terminal behind the file descriptor fd.
 func NewTerminal(in io.Reader, out io.Writer, fd int) Terminal {
+	// The state from before the menu. A command may leave behind another one.
+	var original *term.State
 	return Terminal{
 		In:  in,
 		Out: out,
@@ -62,7 +64,10 @@ func NewTerminal(in io.Reader, out io.Writer, fd int) Terminal {
 			if err != nil {
 				return nil, err
 			}
-			return func() { _ = term.Restore(fd, state) }, nil
+			if original == nil {
+				original = state
+			}
+			return func() { _ = term.Restore(fd, original) }, nil
 		},
 	}
 }
@@ -113,6 +118,7 @@ const (
 	keySelect
 	keyBack
 	keyHelp
+	keyCopy
 	keyInterrupt
 	keyDigit // keyDigit+n is the digit n
 )
@@ -154,6 +160,8 @@ func parseKeys(b []byte) []key {
 			k = keyBack
 		case c == '?' || c == 'h':
 			k = keyHelp
+		case c == 'c':
+			k = keyCopy
 		case c >= '1' && c <= '9':
 			k = keyDigit + key(c-'0')
 		}
@@ -262,16 +270,16 @@ func (m *menu) launch(item *Item) error {
 		if n == 0 {
 			continue
 		}
-		switch buf[0] {
-		case '\r', '\n', 'r':
+		switch parseKeys(buf[:n])[0] {
+		case keySelect:
 			return m.run(line, args)
-		case 'c':
+		case keyCopy:
 			if err := m.actions.Copy(line); err != nil {
 				note = "Could not copy it: " + err.Error()
 			} else {
 				note = "Copied to the clipboard."
 			}
-		case 'q', 0x1b, 3:
+		case keyBack, keyInterrupt:
 			return nil
 		}
 	}

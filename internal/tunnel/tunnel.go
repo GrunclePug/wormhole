@@ -83,6 +83,7 @@ func Join(ctx context.Context, sess *rendezvous.Session, opts transit.Options) (
 
 type hintsMessage struct {
 	Transit transit.Hints `json:"transit"`
+	Error   *string       `json:"error,omitempty"` // instead, if the peer gave up
 }
 
 func connect(ctx context.Context, sess *rendezvous.Session, role transit.Role, opts transit.Options,
@@ -97,7 +98,7 @@ func connect(ctx context.Context, sess *rendezvous.Session, role transit.Role, o
 	}
 	defer tr.Close()
 
-	data, err := json.Marshal(hintsMessage{tr.Hints()})
+	data, err := json.Marshal(hintsMessage{Transit: tr.Hints()})
 	if err != nil {
 		return nil, err
 	}
@@ -110,6 +111,9 @@ func connect(ctx context.Context, sess *rendezvous.Session, role transit.Role, o
 	var peer hintsMessage
 	if err := json.Unmarshal(data, &peer); err != nil {
 		return nil, fmt.Errorf("the other side sent something unexpected: %w", err)
+	}
+	if peer.Error != nil {
+		return nil, fmt.Errorf("the other side gave up: %q", *peer.Error)
 	}
 	tr.AddPeerHints(peer.Transit)
 	pipe, err := tr.Connect(ctx)

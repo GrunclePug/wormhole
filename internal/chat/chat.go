@@ -4,6 +4,7 @@ package chat
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/grunclepug/rig/tty"
 	"github.com/grunclepug/wormhole/internal/rendezvous"
@@ -29,11 +31,14 @@ const (
 type message struct {
 	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
+	// Error stands alone, when the other side gave up before the chat began.
+	Error *string `json:"error,omitempty"`
 }
 
 // Options configures Run.
 type Options struct {
 	In          io.Reader
+	Interactive bool      // a user types into In, and can leave with /quit
 	Out         io.Writer // the messages
 	Status      io.Writer // everything else
 	Silent      bool      // print nothing but the peer's messages
@@ -43,17 +48,14 @@ type Options struct {
 type screen struct {
 	opts      Options
 	terminal  bool // Out is a terminal
-	echoed    bool // so is In, and it has already shown what the user typed
+	echoed    bool // and it has already shown what the user typed
 	you, peer string
 }
 
 func newScreen(opts Options) *screen {
-	isTerminal := func(v any) bool {
-		f, ok := v.(*os.File)
-		return ok && tty.IsTerminal(f)
-	}
-	s := &screen{opts: opts, terminal: isTerminal(opts.Out), you: "[you]  ", peer: "[peer] "}
-	s.echoed = s.terminal && isTerminal(opts.In)
+	out, ok := opts.Out.(*os.File)
+	s := &screen{opts: opts, terminal: ok && tty.IsTerminal(out), you: "[you]  ", peer: "[peer] "}
+	s.echoed = s.terminal && opts.Interactive
 	if s.terminal && os.Getenv("NO_COLOR") == "" {
 		s.you = "\x1b[36m[you]\x1b[0m  "
 		s.peer = "\x1b[33m[peer]\x1b[0m "
@@ -61,29 +63,35 @@ func newScreen(opts Options) *screen {
 	return s
 }
 
-func (s *screen) received(text string) {
-	switch {
-	case !s.opts.Silent && s.terminal:
-		// Replace the line the user may be typing on.
-		fmt.Fprintf(s.opts.Out, "\r\x1b[2K%s%s\n", s.peer, safe.Line(text))
-	case !s.opts.Silent:
-		fmt.Fprintf(s.opts.Out, "%s%s\n", s.peer, safe.Line(text))
-	case s.terminal:
-		fmt.Fprintln(s.opts.Out, safe.Text(text))
-	default:
-		fmt.Fprintln(s.opts.Out, text)
+func (s *screen) received(text string) error {
+	if s.opts.Silent && !s.terminal {
+		_, err := fmt.Fprintln(s.opts.Out, text)
+		return err
 	}
-}
-
-func (s *screen) sent(text string) {
+	text = strings.TrimSuffix(text, "\r")
 	switch {
 	case s.opts.Silent:
-	case s.echoed:
-		// Replace what the user typed.
-		fmt.Fprintf(s.opts.Out, "\x1b[1A\x1b[2K\r%s%s\n", s.you, text)
+		text = safe.Text(text)
+	case s.terminal:
+		// Replace the line the user may be typing on.
+		text = "\r\x1b[2K" + s.peer + safe.Line(text)
 	default:
-		fmt.Fprintf(s.opts.Out, "%s%s\n", s.you, text)
+		text = s.peer + safe.Line(text)
 	}
+	_, err := fmt.Fprintln(s.opts.Out, text)
+	return err
+}
+
+func (s *screen) sent(text string) error {
+	if s.opts.Silent {
+		return nil
+	}
+	text = s.you + safe.Line(strings.TrimSuffix(text, "\r"))
+	if s.echoed {
+		text = "\x1b[1A\x1b[2K\r" + text // replace what the user typed
+	}
+	_, err := fmt.Fprintln(s.opts.Out, text)
+	return err
 }
 
 func (s *screen) status(text string) {
@@ -96,14 +104,17 @@ func (s *screen) status(text string) {
 	fmt.Fprintln(s.opts.Status, text)
 }
 
-// Run chats until either side leaves or ctx ends. The user leaves with /quit,
-// /exit or the end of the input.
+// Run chats until either side leaves or ctx ends. The user leaves with the end
+// of the input or, if they are typing it, with /quit or /exit.
 func Run(ctx context.Context, sess *rendezvous.Session, opts Options) error {
 	s := newScreen(opts)
-	if opts.ReceiveOnly {
+	switch {
+	case opts.ReceiveOnly:
 		s.status("Connected. Messages from the other side appear here. Press Ctrl+C to leave.")
-	} else {
+	case opts.Interactive:
 		s.status("Connected. Type a message and press Enter to send it, or /quit to leave.")
+	default:
+		s.status("Connected.")
 	}
 
 	recvCtx, cancel := context.WithCancel(ctx)
@@ -121,7 +132,9 @@ func Run(ctx context.Context, sess *rendezvous.Session, opts Options) error {
 	for {
 		select {
 		case text := <-received:
-			s.received(text)
+			if err := s.received(text); err != nil {
+				return errors.Join(err, leave(ctx, sess))
+			}
 		case err := <-recvErr:
 			if ctx.Err() != nil {
 				leave(ctx, sess)
@@ -130,19 +143,33 @@ func Run(ctx context.Context, sess *rendezvous.Session, opts Options) error {
 			if err != nil {
 				return err
 			}
+			if !opts.Interactive && !opts.ReceiveOnly {
+				select {
+				case err := <-readErr:
+					return err
+				default:
+					return errors.New("the other side left before the end of the input")
+				}
+			}
 			s.status("The other side left.")
 			return nil
 		case text := <-lines:
-			if cmd := strings.TrimSpace(text); cmd == "/quit" || cmd == "/exit" {
+			cmd := strings.TrimSpace(text)
+			if opts.Interactive && (cmd == "/quit" || cmd == "/exit") {
 				return leave(ctx, sess)
 			}
-			if strings.TrimSpace(text) == "" && !opts.Silent {
+			if !opts.Interactive && !utf8.ValidString(text) {
+				return errors.Join(errors.New("the input is not valid UTF-8"), leave(ctx, sess))
+			}
+			if cmd == "" && !opts.Silent {
 				continue
 			}
 			if err := send(ctx, sess, message{Type: typeChat, Text: text}); err != nil {
 				return err
 			}
-			s.sent(text)
+			if err := s.sent(text); err != nil {
+				return errors.Join(err, leave(ctx, sess))
+			}
 		case err := <-readErr:
 			return errors.Join(err, leave(ctx, sess))
 		}
@@ -175,6 +202,9 @@ func receive(ctx context.Context, sess *rendezvous.Session, out chan<- string) e
 		if err := json.Unmarshal(data, &m); err != nil {
 			return fmt.Errorf("the other side sent something unexpected: %w", err)
 		}
+		if m.Error != nil {
+			return fmt.Errorf("the other side gave up: %q", *m.Error)
+		}
 		switch m.Type {
 		case typeLeave:
 			return nil
@@ -196,6 +226,7 @@ func readLines(ctx context.Context, r io.Reader) (<-chan string, <-chan error) {
 	go func() {
 		scanner := bufio.NewScanner(r)
 		scanner.Buffer(nil, maxLine)
+		scanner.Split(splitLines)
 		for scanner.Scan() {
 			select {
 			case lines <- scanner.Text():
@@ -210,4 +241,15 @@ func readLines(ctx context.Context, r io.Reader) (<-chan string, <-chan error) {
 		done <- err
 	}()
 	return lines, done
+}
+
+// splitLines is bufio.ScanLines, but keeps a carriage return.
+func splitLines(data []byte, atEOF bool) (advance int, line []byte, err error) {
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return i + 1, data[:i], nil
+	}
+	if atEOF && len(data) > 0 {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
 }

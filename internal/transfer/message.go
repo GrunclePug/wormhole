@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/grunclepug/wormhole/internal/rendezvous"
 	"github.com/grunclepug/wormhole/internal/transit"
@@ -98,8 +99,11 @@ func receive(ctx context.Context, sess *rendezvous.Session) (message, error) {
 	return m, nil
 }
 
-// Refuse tells the peer that we are giving up, so it doesn't wait for more.
+// Refuse tells the peer that we are giving up, so it doesn't wait for more. It
+// does so even if that is because ctx ended.
 func Refuse(ctx context.Context, sess *rendezvous.Session, reason string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
 	_ = send(ctx, sess, message{Error: &reason})
 }
 

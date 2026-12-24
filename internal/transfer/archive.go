@@ -2,19 +2,22 @@ package transfer
 
 import (
 	"archive/zip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 )
 
 // packDirectory writes the contents of dir to w as a zip file. Like the
 // reference client, it follows symbolic links, because the format it shares
 // with other clients has no way to send them.
-func packDirectory(w io.Writer, dir string) (numBytes, numFiles int64, err error) {
+func packDirectory(ctx context.Context, w io.Writer, dir string) (numBytes, numFiles int64, err error) {
 	root, err := os.Stat(dir)
 	if err != nil {
 		return 0, 0, err
@@ -42,14 +45,16 @@ func packDirectory(w io.Writer, dir string) (numBytes, numFiles int64, err error
 						return fmt.Errorf("%s links back to a directory that contains it", file)
 					}
 				}
-				if _, err := zw.CreateHeader(zipHeader(st, name+"/")); err != nil {
-					return err
-				}
 				if err := walk(file, name, append(parents[:len(parents):len(parents)], st)); err != nil {
 					return err
 				}
+				// The reference client applies permissions as it goes, so one
+				// that takes away writing has to come after the contents.
+				if _, err := zw.CreateHeader(zipHeader(st, name+"/")); err != nil {
+					return err
+				}
 			case st.Mode().IsRegular():
-				n, err := packFile(zw, st, file, name)
+				n, err := packFile(ctx, zw, st, file, name)
 				if err != nil {
 					return err
 				}
@@ -67,7 +72,7 @@ func packDirectory(w io.Writer, dir string) (numBytes, numFiles int64, err error
 	return numBytes, numFiles, zw.Close()
 }
 
-func packFile(zw *zip.Writer, st os.FileInfo, file, name string) (int64, error) {
+func packFile(ctx context.Context, zw *zip.Writer, st os.FileInfo, file, name string) (int64, error) {
 	f, err := os.Open(file)
 	if err != nil {
 		return 0, err
@@ -77,7 +82,7 @@ func packFile(zw *zip.Writer, st os.FileInfo, file, name string) (int64, error) 
 	if err != nil {
 		return 0, err
 	}
-	return io.Copy(w, f)
+	return io.Copy(w, ctxReader{ctx, f})
 }
 
 func zipHeader(st os.FileInfo, name string) *zip.FileHeader {
@@ -86,12 +91,28 @@ func zipHeader(st os.FileInfo, name string) *zip.FileHeader {
 	return h
 }
 
-// unpackDirectory extracts a zip file into dest, which must not exist yet. The
-// archive comes from the peer, so nothing in it is trusted: entries can't leave
-// dest, only files and directories are created, none is written twice, and the
-// total may not exceed maxBytes, the size the user agreed to. If anything is
-// wrong, dest is removed again.
-func unpackDirectory(r io.ReaderAt, size int64, dest string, maxBytes int64) (err error) {
+const (
+	// No real directory is nested this deep, or consists of mostly directories.
+	maxDepth    = 256
+	maxDirs     = 10_000
+	maxDirsEach = 10 // for every file
+)
+
+// unpacker extracts an archive that comes from the peer, so nothing in it is
+// trusted. Entries can't leave root, only files and directories are created,
+// and no file is written twice. The user has agreed to a number and total size
+// of files, which it may not exceed.
+type unpacker struct {
+	ctx     context.Context
+	root    *os.Root
+	dirMask fs.FileMode // what the user's umask leaves of a directory's mode
+
+	bytes, files, dirs int64 // still allowed
+}
+
+// unpackDirectory extracts a zip file into dest, which must not exist yet. If
+// anything is wrong, it removes dest again.
+func unpackDirectory(ctx context.Context, r io.ReaderAt, size int64, dest string, numBytes, numFiles int64) (err error) {
 	zr, err := zip.NewReader(r, size)
 	if err != nil {
 		return err
@@ -110,72 +131,104 @@ func unpackDirectory(r io.ReaderAt, size int64, dest string, maxBytes int64) (er
 		return err
 	}
 	defer root.Close()
+	st, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
 
-	left := maxBytes
+	u := &unpacker{ctx: ctx, root: root, dirMask: st.Mode().Perm(), bytes: numBytes, files: numFiles, dirs: maxDirs}
+	if numFiles < math.MaxInt64/maxDirsEach-maxDirs {
+		u.dirs += numFiles * maxDirsEach
+	}
 	for _, f := range zr.File {
-		n, err := unpackEntry(root, f, left)
-		if err != nil {
+		if err := u.entry(f); err != nil {
 			return fmt.Errorf("unpacking %q: %w", f.Name, err)
 		}
-		left -= n
 	}
 	return nil
 }
 
-func unpackEntry(root *os.Root, f *zip.File, maxBytes int64) (int64, error) {
+func (u *unpacker) entry(f *zip.File) error {
 	name := path.Clean(f.Name)
-	if !filepath.IsLocal(name) {
-		return 0, errors.New("the path leads out of the directory")
-	}
 	mode := f.Mode()
-	if mode.IsDir() {
+	switch {
+	case !filepath.IsLocal(name):
+		return errors.New("the path leads out of the directory")
+	case strings.Count(name, "/") >= maxDepth:
+		return errors.New("too many nested directories")
+	case mode.IsDir():
+		if err := u.mkdirAll(name); err != nil {
+			return err
+		}
+		if mode.Perm() == 0 {
+			return nil // made by a program that doesn't record it
+		}
 		// Always leave the owner in, so that the contents can be written.
-		if err := root.MkdirAll(path.Dir(name), 0o777); err != nil {
-			return 0, err
-		}
-		err := root.Mkdir(name, dirPerm(mode))
-		if errors.Is(err, fs.ErrExist) {
-			err = nil
-		}
-		return 0, err
+		return u.root.Chmod(name, mode.Perm()&u.dirMask|0o700)
+	case !mode.IsRegular():
+		return errors.New("not a file or a directory")
 	}
-	if !mode.IsRegular() {
-		return 0, errors.New("not a file or a directory")
+	if err := u.mkdirAll(path.Dir(name)); err != nil {
+		return err
 	}
+	return u.file(f, name, mode.Perm())
+}
 
-	if err := root.MkdirAll(path.Dir(name), 0o777); err != nil {
-		return 0, err
+// mkdirAll is like Root.MkdirAll, but counts what it creates.
+func (u *unpacker) mkdirAll(name string) error {
+	if name == "." {
+		return nil
 	}
-	perm := mode.Perm()
+	for i := 0; i <= len(name); i++ {
+		if i < len(name) && name[i] != '/' {
+			continue
+		}
+		err := u.root.Mkdir(name[:i], 0o777)
+		switch {
+		case errors.Is(err, fs.ErrExist):
+			// If this is a file, whatever comes next will fail.
+		case err != nil:
+			return err
+		default:
+			if u.dirs--; u.dirs < 0 {
+				return errors.New("too many directories")
+			}
+		}
+	}
+	return nil
+}
+
+func (u *unpacker) file(f *zip.File, name string, perm fs.FileMode) error {
+	if u.files--; u.files < 0 {
+		return errors.New("there are more files than the sender said")
+	}
 	if perm == 0 {
 		perm = 0o666
 	}
 	in, err := f.Open()
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer in.Close()
-	out, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	out, err := u.root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	// The header may lie about the size, so count what really comes out.
-	n, err := io.Copy(out, io.LimitReader(in, maxBytes+1))
+	// The header may lie about the size, so count what really comes out. Read
+	// one byte more than allowed, since only the end reveals a bad checksum.
+	limit := u.bytes
+	if limit < math.MaxInt64 {
+		limit++
+	}
+	n, err := io.Copy(out, io.LimitReader(ctxReader{u.ctx, in}, limit))
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
-		return n, err
+		return err
 	}
-	if n > maxBytes {
-		return n, errors.New("the contents are larger than the sender said")
+	if u.bytes -= n; u.bytes < 0 {
+		return errors.New("the contents are larger than the sender said")
 	}
-	return n, nil
-}
-
-func dirPerm(mode fs.FileMode) fs.FileMode {
-	if mode.Perm() == 0 {
-		return 0o777
-	}
-	return mode.Perm() | 0o700
+	return nil
 }

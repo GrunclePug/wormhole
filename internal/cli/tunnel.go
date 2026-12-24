@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"strings"
 
 	"github.com/grunclepug/wormhole/internal/rendezvous"
 	"github.com/grunclepug/wormhole/internal/transit"
@@ -22,8 +24,9 @@ The first form shares a port, for example of a web server, and shows the code
 for the other side. The other side runs the second form and connects to its own
 port instead. It can reach that one port and nothing else.
 
-A port can also be <host>:<port>. Without a host, it is this machine only. Both
-sides must use this program.`,
+A port can also be <host>:<port>. Without a host, it is this machine only. With
+--stdio, the command ends when the shared port closes the connection. Both sides
+must use this program.`,
 	setup: func(f *flags) runFunc {
 		var o sessionOptions
 		var listen string
@@ -53,7 +56,7 @@ sides must use this program.`,
 				return err
 			}
 			if stdio {
-				if o.code == "" {
+				if o.code == "" && os.Getenv(codeVariable) == "" {
 					return usagef("--stdio needs a code")
 				}
 				return o.pipeTunnel(ctx, a)
@@ -102,6 +105,9 @@ func (o *sessionOptions) joinTunnel(ctx context.Context, a *app, listen string) 
 	if !tunnel.IsLoopback(ln.Addr()) {
 		fmt.Fprintf(a.err, "Warning: other machines can connect to %s too.\n", ln.Addr())
 	}
+	if o.silent && strings.HasSuffix(addr, ":0") {
+		fmt.Fprintln(a.err, ln.Addr())
+	}
 	fmt.Fprintf(o.status(a), "Connected. Use %s to reach the other side. Press Ctrl+C to stop.\n", ln.Addr())
 	return o.tunnelEnded(a, t.Listen(ctx, ln))
 }
@@ -115,11 +121,7 @@ func (o *sessionOptions) pipeTunnel(ctx context.Context, a *app) error {
 	if err != nil {
 		return err
 	}
-	err = t.Pipe(ctx, a.in, a.out)
-	if ctx.Err() != nil {
-		return nil // ssh ends its ProxyCommand with a signal when it is done
-	}
-	return err
+	return t.Pipe(ctx, a.in, a.out)
 }
 
 // openTunnel turns sess into a tunnel. It closes sess, which has done its job.
@@ -133,7 +135,7 @@ func (o *sessionOptions) openTunnel(ctx context.Context, a *app, sess *rendezvou
 
 func (o *sessionOptions) tunnelEnded(a *app, err error) error {
 	if errors.Is(err, tunnel.ErrPeerLeft) {
-		fmt.Fprintln(o.status(a), "The other side closed the tunnel.")
+		fmt.Fprintln(o.status(a), "The connection has ended.")
 		return nil
 	}
 	return err

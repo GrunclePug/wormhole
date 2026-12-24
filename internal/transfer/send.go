@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
 	"io"
 	"os"
 	"path/filepath"
+	"unicode/utf8"
 
 	"github.com/grunclepug/wormhole/internal/rendezvous"
 	"github.com/grunclepug/wormhole/internal/transit"
@@ -38,7 +40,7 @@ func (s *Source) String() string { return s.description }
 
 // OpenPath prepares a file or directory for sending. A directory is packed
 // into a temporary zip file first.
-func OpenPath(path string) (*Source, error) {
+func OpenPath(ctx context.Context, path string) (*Source, error) {
 	st, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -71,17 +73,17 @@ func OpenPath(path string) (*Source, error) {
 		if name == string(filepath.Separator) {
 			return nil, errors.New("can't send the root directory")
 		}
-		return packSource(path, name)
+		return packSource(ctx, path, name)
 	}
 	return nil, fmt.Errorf("%s is neither a file nor a directory", path)
 }
 
-func packSource(path, name string) (*Source, error) {
-	f, err := tempFile()
+func packSource(ctx context.Context, path, name string) (*Source, error) {
+	f, err := tempFile(spoolDir())
 	if err != nil {
 		return nil, err
 	}
-	numBytes, numFiles, err := packDirectory(f, path)
+	numBytes, numFiles, err := packDirectory(ctx, f, path)
 	if err != nil {
 		f.Close()
 		return nil, err
@@ -104,7 +106,7 @@ func packSource(path, name string) (*Source, error) {
 // Spool reads r to its end into a temporary file. The protocol needs to know
 // the size of what it sends in advance.
 func Spool(r io.Reader, name string) (*Source, error) {
-	f, err := tempFile()
+	f, err := tempFile(spoolDir())
 	if err != nil {
 		return nil, err
 	}
@@ -125,26 +127,27 @@ func Spool(r io.Reader, name string) (*Source, error) {
 	}, nil
 }
 
-// tempFile creates a temporary file that is already unlinked, so it goes away
-// with the process whatever happens.
-func tempFile() (*os.File, error) {
-	f, err := os.CreateTemp("", "wormhole-*")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.Remove(f.Name()); err != nil {
-		f.Close()
-		return nil, err
-	}
-	return f, nil
-}
-
 func rewind(f *os.File) (size int64, err error) {
 	if size, err = f.Seek(0, io.SeekEnd); err != nil {
 		return 0, err
 	}
 	_, err = f.Seek(0, io.SeekStart)
 	return size, err
+}
+
+// CheckText tells whether SendText can send text.
+func CheckText(text string) error {
+	if !utf8.ValidString(text) {
+		return errors.New("the text is not valid UTF-8; send it as a file")
+	}
+	data, err := json.Marshal(message{Offer: &offer{Message: &text}})
+	if err != nil {
+		return err
+	}
+	if len(data) > rendezvous.MaxMessage {
+		return errors.New("the text is too long; send it as a file")
+	}
+	return nil
 }
 
 // SendText sends a message, which the peer gets without a transit connection.

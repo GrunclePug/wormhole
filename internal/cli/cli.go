@@ -13,12 +13,13 @@ import (
 	"syscall"
 
 	"github.com/grunclepug/rig/flexflag"
+	"github.com/grunclepug/wormhole/internal/safe"
 )
 
 const (
-	exitFailure   = 1
-	exitUsage     = 2
-	exitCancelled = 130 // what shells report after Ctrl+C
+	exitFailure = 1
+	exitUsage   = 2
+	exitSignal  = 128 // plus its number, as shells report it
 )
 
 // app is what the commands need from the process they run in.
@@ -78,6 +79,11 @@ type exitError int
 
 func (e exitError) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
 
+// caught is the reason a command's context ended, if that was a signal.
+type caught struct{ syscall.Signal }
+
+func (c caught) Error() string { return c.Signal.String() }
+
 // Main runs wormhole with the arguments that follow its name, and returns its
 // exit status.
 func Main(version string, args []string) int {
@@ -86,19 +92,26 @@ func Main(version string, args []string) int {
 }
 
 func (a *app) main(args []string) int {
-	signals := []os.Signal{syscall.SIGTERM, syscall.SIGHUP}
-	if len(args) > 0 && args[0] == "menu" {
-		// Ctrl+C is for the command that the menu runs. Not signal.Ignore,
-		// which that command would inherit.
-		signal.Notify(make(chan os.Signal, 1), os.Interrupt)
-	} else {
-		signals = append(signals, os.Interrupt)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	signals := make(chan os.Signal, 1)
+	for _, s := range []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+		// Programs such as nohup have us ignore one, so that we survive it.
+		if !signal.Ignored(s) {
+			signal.Notify(signals, s)
+		}
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), signals...)
-	defer stop()
-	// A second signal ends us at once, in case cleaning up gets stuck.
-	context.AfterFunc(ctx, stop)
-
+	inMenu := len(args) > 0 && args[0] == "menu"
+	go func() {
+		for s := range signals {
+			if s == syscall.SIGINT && inMenu {
+				continue // it was for the command that the menu runs
+			}
+			// A second signal ends us at once, in case cleaning up gets stuck.
+			signal.Stop(signals)
+			cancel(caught{s.(syscall.Signal)})
+			return
+		}
+	}()
 	return a.run(ctx, args)
 }
 
@@ -110,15 +123,20 @@ func (a *app) run(ctx context.Context, args []string) int {
 	case err == nil:
 		return 0
 	case ctx.Err() != nil:
-		fmt.Fprintln(a.err, "\nCancelled.")
-		return exitCancelled
-	case errors.As(err, &usage):
-		fmt.Fprintf(a.err, "wormhole: %v\n", err)
-		return exitUsage
+		why := caught{syscall.SIGINT}
+		errors.As(context.Cause(ctx), &why)
+		if why.Signal == syscall.SIGINT {
+			fmt.Fprintln(a.err, "\nCancelled.")
+		}
+		return exitSignal + int(why.Signal)
 	case errors.As(err, &exit):
 		return int(exit)
 	}
-	fmt.Fprintf(a.err, "wormhole: %v\n", err)
+	// It may contain something that came from the relay or the other side.
+	fmt.Fprintf(a.err, "wormhole: %s\n", safe.Text(err.Error()))
+	if errors.As(err, &usage) {
+		return exitUsage
+	}
 	return exitFailure
 }
 

@@ -62,9 +62,7 @@ func menuTree() *menu.Item {
 			{Title: "File or directory", Summary: "Send it from this machine", Args: []string{"send"}, Fields: []menu.Field{
 				{Label: "Path", Required: true, Path: true}, ownCode, qr,
 			}},
-			{Title: "Text message", Summary: "Send a line of text", Args: []string{"send"}, Fields: []menu.Field{
-				{Label: "Message", Required: true, Flag: "--text"}, ownCode, qr,
-			}},
+			{Title: "Text message", Summary: "Type a message and send it", Args: []string{"send", "--text", "-"}, Fields: []menu.Field{ownCode, qr}},
 			{Title: "Clipboard", Summary: "Send the text on the clipboard", Args: []string{"clip", "send"}, Fields: []menu.Field{ownCode}},
 			{Title: "Share a TCP port", Summary: "Let the other side connect to it", Args: []string{"tunnel"}, Fields: []menu.Field{
 				{Label: "Port", Hint: "such as 8080", Required: true}, ownCode,

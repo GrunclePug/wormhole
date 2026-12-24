@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,14 +63,14 @@ func exchange(t *testing.T, sender func(context.Context, *rendezvous.Session) er
 	go func() { errc <- sender(ctx, a) }()
 	recvErr = Receive(ctx, b, opts)
 	if recvErr != nil {
-		b.Close(ctx, "")
+		Refuse(ctx, b, recvErr.Error())
 	}
 	return <-errc, recvErr
 }
 
 func sendPath(t *testing.T, path string) func(context.Context, *rendezvous.Session) error {
 	t.Helper()
-	src, err := OpenPath(path)
+	src, err := OpenPath(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,9 +81,9 @@ func sendPath(t *testing.T, path string) func(context.Context, *rendezvous.Sessi
 }
 
 // sendOffer makes an offer that this package would never make.
-func sendOffer(off offer, contents []byte) func(context.Context, *rendezvous.Session) error {
+func sendOffer(t *testing.T, off offer, contents []byte) func(context.Context, *rendezvous.Session) error {
 	return func(ctx context.Context, s *rendezvous.Session) error {
-		f, err := tempFile()
+		f, err := tempFile(t.TempDir())
 		if err != nil {
 			return err
 		}
@@ -97,8 +98,8 @@ func sendOffer(off offer, contents []byte) func(context.Context, *rendezvous.Ses
 	}
 }
 
-func fileOf(name string, contents []byte) func(context.Context, *rendezvous.Session) error {
-	return sendOffer(offer{File: &fileOffer{Filename: name, Filesize: int64(len(contents))}}, contents)
+func fileOf(t *testing.T, name string, contents []byte) func(context.Context, *rendezvous.Session) error {
+	return sendOffer(t, offer{File: &fileOffer{Filename: name, Filesize: int64(len(contents))}}, contents)
 }
 
 func write(t *testing.T, path, contents string) {
@@ -210,12 +211,13 @@ func TestPeerCannotChooseThePath(t *testing.T) {
 		{"", ""},
 		{"new\nline", ""},
 		{"nul\x00byte", ""},
+		{"f\u202egpj.exe", ""}, // shows as fexe.jpg
 		{strings.Repeat("x", 256), ""},
 	} {
 		parent := t.TempDir()
 		dst := filepath.Join(parent, "dst")
 		write(t, filepath.Join(dst, "keep"), "keep")
-		sendErr, recvErr := exchange(t, fileOf(tc.offered, []byte("evil")), receiveOptions(dst))
+		sendErr, recvErr := exchange(t, fileOf(t, tc.offered, []byte("evil")), receiveOptions(dst))
 		want := "keep"
 		if tc.stored != "" {
 			want = tc.stored + " keep"
@@ -233,7 +235,7 @@ func TestPeerCannotChooseThePath(t *testing.T) {
 		parent := t.TempDir()
 		dst := filepath.Join(parent, "dst")
 		os.Mkdir(dst, 0o755)
-		exchange(t, sendOffer(offer{Directory: &directoryOffer{Mode: zipMode, Dirname: "../../evil", Zipsize: int64(len(zipOf(t))), Numbytes: 0}}, zipOf(t)), receiveOptions(dst))
+		exchange(t, sendOffer(t, offer{Directory: &directoryOffer{Mode: zipMode, Dirname: "../../evil", Zipsize: int64(len(zipOf(t))), Numbytes: 0}}, zipOf(t)), receiveOptions(dst))
 		if got := list(t, parent) + " / " + list(t, dst); got != "dst / evil" {
 			t.Errorf("got %q", got)
 		}
@@ -261,7 +263,7 @@ func TestExistingFiles(t *testing.T) {
 			write(t, filepath.Join(dir, "f"), "old")
 			opts := receiveOptions(tt.output(dir))
 			opts.Accept, opts.Confirm = tt.accept, tt.confirm
-			sendErr, recvErr := exchange(t, fileOf("f", []byte("new")), opts)
+			sendErr, recvErr := exchange(t, fileOf(t, "f", []byte("new")), opts)
 			if (tt.want == "new") != (sendErr == nil && recvErr == nil) {
 				t.Errorf("errors: %v, %v", sendErr, recvErr)
 			}
@@ -277,7 +279,7 @@ func TestExistingFiles(t *testing.T) {
 		if err := os.Symlink("target", filepath.Join(dir, "f")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := exchange(t, fileOf("f", []byte("new")), receiveOptions(filepath.Join(dir, "f"))); err == nil {
+		if _, err := exchange(t, fileOf(t, "f", []byte("new")), receiveOptions(filepath.Join(dir, "f"))); err == nil {
 			t.Error("replaced a link")
 		}
 		check(t, filepath.Join(dir, "target"), "old")
@@ -286,7 +288,7 @@ func TestExistingFiles(t *testing.T) {
 		// "f.tmp" used to be overwritten and then renamed.
 		dir := t.TempDir()
 		write(t, filepath.Join(dir, "f.tmp"), "mine")
-		if _, err := exchange(t, fileOf("f", []byte("new")), receiveOptions(dir)); err != nil {
+		if _, err := exchange(t, fileOf(t, "f", []byte("new")), receiveOptions(dir)); err != nil {
 			t.Error(err)
 		}
 		check(t, filepath.Join(dir, "f.tmp"), "mine")
@@ -300,16 +302,16 @@ func TestAsksFirst(t *testing.T) {
 	opts := receiveOptions(dir)
 	opts.Accept = false
 	opts.Confirm = func(_ context.Context, q string, _ bool) (bool, error) { asked = q; return false, nil }
-	sendErr, recvErr := exchange(t, fileOf("\x1b[2Jf\u202egpj.exe", []byte("x")), opts)
-	if !errors.Is(recvErr, ErrRejected) || list(t, dir) != "" {
-		t.Fatalf("%v, stored %q", recvErr, list(t, dir))
+	sendErr, recvErr := exchange(t, fileOf(t, "f", []byte("x")), opts)
+	if !errors.Is(recvErr, ErrRejected) || list(t, dir) != "" || !strings.Contains(asked, `file "f" (1 B)`) {
+		t.Fatalf("asked %q; %v, stored %q", asked, recvErr, list(t, dir))
 	}
-	// The sender hears about it. It used to wait forever.
 	if sendErr == nil || !strings.Contains(sendErr.Error(), "transfer rejected") {
 		t.Fatalf("sender: %v", sendErr)
 	}
-	opts.Confirm = func(_ context.Context, q string, _ bool) (bool, error) { asked = q; return false, nil }
-	exchange(t, fileOf("f\u202egpj.exe", []byte("x")), opts)
+	// With -o, the peer's name for it can be anything.
+	opts.Output = filepath.Join(dir, "mine")
+	exchange(t, fileOf(t, "f\u202egpj.exe", []byte("x")), opts)
 	if !strings.Contains(asked, `f\u202egpj.exe`) {
 		t.Fatalf("question = %q", asked)
 	}
@@ -324,7 +326,7 @@ func TestBadOffers(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			sendErr, recvErr := exchange(t, sendOffer(off, nil), receiveOptions(dir))
+			sendErr, recvErr := exchange(t, sendOffer(t, off, nil), receiveOptions(dir))
 			if sendErr == nil || recvErr == nil || list(t, dir) != "" {
 				t.Fatalf("%v, %v, stored %q", sendErr, recvErr, list(t, dir))
 			}
@@ -336,7 +338,7 @@ func TestSizeMismatch(t *testing.T) {
 	for name, claimed := range map[string]int64{"sends less": 100, "sends more": 2} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			sender := sendOffer(offer{File: &fileOffer{Filename: "f", Filesize: claimed}}, []byte("contents"))
+			sender := sendOffer(t, offer{File: &fileOffer{Filename: "f", Filesize: claimed}}, []byte("contents"))
 			sendErr, recvErr := exchange(t, func(ctx context.Context, s *rendezvous.Session) error {
 				ctx, cancel := context.WithTimeout(ctx, time.Second)
 				defer cancel()
@@ -352,11 +354,114 @@ func TestSizeMismatch(t *testing.T) {
 // TestCancelMidTransfer: Ctrl+C used to do nothing once the data was flowing.
 func TestCancelMidTransfer(t *testing.T) {
 	dir := t.TempDir()
-	ctx, cancel := context.WithCancel(testContext(t))
+	ctx := testContext(t)
 	a, b := newSessions(t, ctx)
-	go sendOffer(offer{File: &fileOffer{Filename: "f", Filesize: 1 << 30, Resumable: true}}, []byte("stalled"))(ctx, a)
-	time.AfterFunc(300*time.Millisecond, cancel)
-	if err := Receive(ctx, b, receiveOptions(dir)); !errors.Is(err, context.Canceled) {
+	sendCtx, stopSending := context.WithCancel(ctx)
+	defer stopSending()
+	go sendOffer(t, offer{File: &fileOffer{Filename: "f", Filesize: 1 << 30, Resumable: true}}, []byte("stalled"))(sendCtx, a)
+	recvCtx, stopReceiving := context.WithCancel(ctx)
+	time.AfterFunc(300*time.Millisecond, stopReceiving)
+	if err := Receive(recvCtx, b, receiveOptions(dir)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Receive = %v", err)
+	}
+	check(t, filepath.Join(dir, "f"+partialSuffix), "stalled")
+}
+
+// TestRefuse: Ctrl+C at a question used to leave the sender waiting forever.
+func TestRefuse(t *testing.T) {
+	ctx := testContext(t)
+	a, b := newSessions(t, ctx)
+	recvCtx, cancel := context.WithCancel(ctx)
+	opts := receiveOptions(t.TempDir())
+	opts.Accept = false
+	opts.Confirm = func(ctx context.Context, _ string, _ bool) (bool, error) { cancel(); return false, ctx.Err() }
+	errc := make(chan error, 1)
+	go func() { errc <- fileOf(t, "f", []byte("x"))(ctx, a) }()
+	if err := Receive(recvCtx, b, opts); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Receive = %v", err)
+	}
+	Refuse(recvCtx, b, "cancelled")
+	if err := <-errc; err == nil || !strings.Contains(err.Error(), "cancelled") {
+		t.Fatalf("Send = %v", err)
+	}
+}
+
+func TestNotEnoughSpace(t *testing.T) {
+	for name, off := range map[string]offer{
+		"file":      {File: &fileOffer{Filename: "f", Filesize: math.MaxInt64}},
+		"directory": {Directory: &directoryOffer{Mode: zipMode, Dirname: "d", Zipsize: math.MaxInt64, Numbytes: math.MaxInt64}},
+	} {
+		dir := t.TempDir()
+		opts := receiveOptions(dir)
+		opts.Accept = false
+		opts.Confirm = func(context.Context, string, bool) (bool, error) { t.Error("asked anyway"); return false, nil }
+		_, recvErr := exchange(t, sendOffer(t, off, nil), opts)
+		if recvErr == nil || !strings.Contains(recvErr.Error(), "not enough space") || list(t, dir) != "" {
+			t.Errorf("%s: %v, stored %q", name, recvErr, list(t, dir))
+		}
+	}
+}
+
+// TestTargetAppears: a file that shows up during a transfer belongs to someone.
+func TestTargetAppears(t *testing.T) {
+	src := filepath.Join(t.TempDir(), "d")
+	write(t, filepath.Join(src, "f"), "new")
+	for name, sender := range map[string]func(context.Context, *rendezvous.Session) error{
+		"file":      fileOf(t, "f", []byte("new")),
+		"directory": sendPath(t, src),
+	} {
+		dir := t.TempDir()
+		opts := receiveOptions(dir)
+		opts.Status = writerFunc(func(p []byte) (int, error) {
+			if strings.HasPrefix(string(p), "Receiving from") {
+				write(t, filepath.Join(dir, "f"), "mine")
+				write(t, filepath.Join(dir, "d"), "mine")
+			}
+			return len(p), nil
+		})
+		_, recvErr := exchange(t, sender, opts)
+		if recvErr == nil {
+			t.Errorf("%s: no error", name)
+			continue
+		}
+		check(t, filepath.Join(dir, "f"), "mine")
+		check(t, filepath.Join(dir, "d"), "mine")
+		_, where, _ := strings.Cut(recvErr.Error(), "what arrived is in \"")
+		where, _, _ = strings.Cut(where, "\"")
+		if name == "directory" {
+			where = filepath.Join(where, "f")
+		}
+		check(t, where, "new")
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestReplacingKeepsPermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secret")
+	write(t, path, "old")
+	os.Chmod(path, 0o600)
+	if _, err := exchange(t, fileOf(t, "f", []byte("new")), receiveOptions(path)); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0o600 {
+		t.Errorf("%v, %v", st.Mode(), err)
+	}
+}
+
+func TestCheckText(t *testing.T) {
+	for text, ok := range map[string]bool{
+		"":             true,
+		"héllo":        true,
+		"latin-1 \xe9": false,
+		strings.Repeat("x", rendezvous.MaxMessage):              false,
+		strings.Repeat("\x01", rendezvous.MaxMessage/5):         false, // six bytes each in JSON
+		strings.Repeat("x", rendezvous.MaxMessage-len("{}")*50): true,
+	} {
+		if err := CheckText(text); (err == nil) != ok {
+			t.Errorf("%.10q (%d bytes): %v", text, len(text), err)
+		}
 	}
 }

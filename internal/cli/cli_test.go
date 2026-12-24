@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -11,12 +12,14 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/grunclepug/rig/teststub"
 	"github.com/grunclepug/wormhole/internal/relay/relaytest"
 	"github.com/grunclepug/wormhole/internal/rendezvous"
+	"golang.org/x/sys/unix"
 )
 
 // TestMain lets the test binary stand in for wormhole, for the commands that
@@ -56,12 +59,21 @@ type running struct {
 // start runs a command line in this process.
 func start(t *testing.T, in io.Reader, terminal string, args ...string) *running {
 	t.Helper()
+	return startApp(t, &app{in: in, openTerminal: func() (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader(terminal)), nil
+	}}, args...)
+}
+
+// startApp is like start, but leaves more of the environment to the caller.
+func startApp(t *testing.T, a *app, args ...string) *running {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	t.Cleanup(cancel)
 	r := &running{stop: cancel, exit: make(chan int, 1)}
-	a := &app{version: "test", in: in, out: &r.out, err: &r.err, listen: "127.0.0.1:0", openTerminal: func() (io.ReadCloser, error) {
-		return io.NopCloser(strings.NewReader(terminal)), nil
-	}}
+	a.version, a.err, a.listen = "test", &r.err, "127.0.0.1:0"
+	if a.out == nil {
+		a.out = &r.out
+	}
 	go func() { r.exit <- a.run(ctx, args) }()
 	return r
 }
@@ -258,10 +270,10 @@ func TestTunnel(t *testing.T) {
 		t.Fatalf("got %q, %v", got, err)
 	}
 	host.stop()
-	if h, c := host.wait(t), client.wait(t); h != exitCancelled || c != 0 {
+	if h, c := host.wait(t), client.wait(t); h != exitSignal+2 || c != 0 {
 		t.Fatalf("exit %d, %d", h, c)
 	}
-	client.await(t, "other side closed the tunnel")
+	client.await(t, "connection has ended")
 }
 
 func TestTunnelWarnsAboutOtherInterfaces(t *testing.T) {
@@ -269,6 +281,7 @@ func TestTunnelWarnsAboutOtherInterfaces(t *testing.T) {
 	host := start(t, noInput, "", on(url, "tunnel", "-c", "7-a-b", echoServer(t))...)
 	client := start(t, noInput, "", on(url, "tunnel", "-s", "-l", "0.0.0.0:0", "7-a-b")...)
 	client.await(t, "Warning: other machines can connect")
+	client.await(t, `(?m)^\S+:[1-9]\d*$`) // how else would a script know the port
 	client.stop()
 	client.wait(t)
 	host.wait(t)
@@ -285,20 +298,25 @@ func TestSSH(t *testing.T) {
 for arg; do
 	case $arg in ProxyCommand=*) proxy=$(printf %s "${arg#ProxyCommand=}" | sed 's/%%/%/g');; esac
 done
-echo "through ssh" | sh -c "exec $proxy"
+echo "through ssh" | "$SHELL" -c "exec $proxy"
 exit 7
 `)
 	env.PrependPATH()
 	t.Setenv("WORMHOLE_TEST_AS_PROGRAM", "1")
-	client := start(t, noInput, "", on(url, "ssh", "me@"+code)...)
+	t.Setenv("SHELL", "/bin/false") // may not be able to run what we quote for sh
+	client := start(t, strings.NewReader(code+"\n"), "", on(url, "ssh", "me@")...)
 	if exit := client.wait(t); exit != 7 || client.out.String() != "THROUGH SSH\n" {
 		t.Fatalf("exit %d, got %q\n%s", exit, client.out.String(), &client.err)
 	}
 	host.wait(t)
+	// Every user of the machine can see the arguments of a program.
+	if log := strings.Join(env.CallsFor("ssh"), "\n"); !strings.Contains(log, "-l me") || strings.Contains(log, code) {
+		t.Errorf("ssh ran with %s", log)
+	}
 }
 
 func TestSSHArgs(t *testing.T) {
-	o := sessionOptions{relayURL: "ws://h/$(touch pwned)", transit: "tcp:h:1", appID: "it's 100%", code: "7-a;b"}
+	o := sessionOptions{relayURL: "ws://h/$(touch pwned)", transit: "tcp:h:1", appID: "it's 100%", code: "7-a-b"}
 	args := o.sshArgs("/opt/my tools/wormhole", "-oProxyCommand=evil")
 	if got := strings.Join(args[len(args)-4:], " "); got != "-l -oProxyCommand=evil -- wormhole-peer" {
 		t.Errorf("destination: %q", got)
@@ -309,9 +327,24 @@ func TestSSHArgs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "/opt/my tools/wormhole\ntunnel\n--stdio\n--relay-url\nws://h/$(touch pwned)\n--transit-helper\ntcp:h:1\n--appid\nit's 100%\n--code\n7-a;b\n"
+	want := "/opt/my tools/wormhole\ntunnel\n--stdio\n--relay-url\nws://h/$(touch pwned)\n--transit-helper\ntcp:h:1\n--appid\nit's 100%\n"
 	if string(out) != want {
 		t.Errorf("got  %q\nwant %q", out, want)
+	}
+	// Each of these keeps the user's configuration from vouching for the other
+	// machine, or from giving it access to this one.
+	wantOptions := "UserKnownHostsFile=/dev/null GlobalKnownHostsFile=/dev/null IgnoreUnknown=KnownHostsCommand KnownHostsCommand=none " +
+		"VerifyHostKeyDNS=no StrictHostKeyChecking=ask ControlPath=none ForwardAgent=no ForwardX11=no ClearAllForwardings=yes " +
+		"Tunnel=no PermitLocalCommand=no"
+	var options []string
+	for i := 2; i+1 < len(args)-4; i += 2 {
+		if args[i] != "-o" {
+			t.Fatalf("argument %d is %q", i, args[i])
+		}
+		options = append(options, args[i+1])
+	}
+	if got := strings.Join(options, " "); got != wantOptions {
+		t.Errorf("options: %s", got)
 	}
 }
 
@@ -363,7 +396,7 @@ func TestCancelWhileAsking(t *testing.T) {
 	r := start(t, in, "", "receive")
 	r.await(t, "Enter the wormhole code")
 	r.stop()
-	if code := r.wait(t); code != exitCancelled {
+	if code := r.wait(t); code != exitSignal+2 {
 		t.Errorf("exit %d", code)
 	}
 }
@@ -395,8 +428,9 @@ func TestUsageErrors(t *testing.T) {
 		"tunnel -c 0- 3000",
 		"tunnel -l 0 0-",
 		"tunnel -0 3000",
-		"ssh",
 		"ssh 0-",
+		"ssh --port 2222 7-a",
+		"send --text x --transit-helper nonsense",
 		"ssh --serve x",
 		"relay x",
 		"menu x",
@@ -442,5 +476,154 @@ func TestCodeURI(t *testing.T) {
 	}
 	if got := codeURI("7-a-b", "ws://h:4000/v1"); got != "wormhole-transfer:7-a-b?rendezvous=ws%3A%2F%2Fh%3A4000%2Fv1" {
 		t.Errorf("got %q", got)
+	}
+}
+
+func TestTextFromStandardInput(t *testing.T) {
+	url, _ := relaytest.Start(t)
+	send := start(t, strings.NewReader("two\nlines"), "", on(url, "send", "--text", "-", "-c", "7-a-b")...)
+	t.Setenv(codeVariable, "7-a-b")
+	recv := start(t, noInput, "", on(url, "receive")...)
+	if s, r := send.wait(t), recv.wait(t); s != 0 || r != 0 || recv.out.String() != "two\nlines\n" {
+		t.Fatalf("exit %d, %d, received %q", s, r, recv.out.String())
+	}
+	for _, in := range []string{"", "caf\xe9", strings.Repeat("x", rendezvous.MaxMessage)} {
+		r := start(t, strings.NewReader(in), "", on(url, "send", "--text", "-")...)
+		if code := r.wait(t); code != exitFailure || strings.Contains(r.err.String(), "code is") {
+			t.Errorf("%.10q: exit %d\n%s", in, code, &r.err)
+		}
+	}
+}
+
+// TestTellsTheOtherSide: whatever ends one side early must end the other too.
+func TestTellsTheOtherSide(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "f")
+	os.WriteFile(file, []byte("x"), 0o644)
+	verify := `Does the other side show the same verifier\?`
+	for _, tt := range []struct {
+		name         string
+		quits, waits []string
+		question     string // to press Ctrl+C at
+	}{
+		{"receive", []string{"receive", "7-a-b"}, []string{"send", "-c", "7-a-b", file}, `Receive file "f"`},
+		{"send --verify", []string{"send", "--verify", "-c", "7-a-b", file}, []string{"receive", "7-a-b"}, verify},
+		{"chat --verify", []string{"chat", "--verify", "7-a-b"}, []string{"listen", "7-a-b"}, verify},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			url, _ := relaytest.Start(t)
+			in, w := io.Pipe()
+			defer w.Close()
+			quits := startApp(t, &app{in: in, openTerminal: func() (io.ReadCloser, error) { return in, nil }}, on(url, tt.quits[0], tt.quits[1:]...)...)
+			waits := start(t, noInput, "", on(url, tt.waits[0], tt.waits[1:]...)...)
+			quits.await(t, tt.question)
+			quits.stop()
+			if q, o := quits.wait(t), waits.wait(t); q != exitSignal+2 || o != exitFailure {
+				t.Errorf("exit %d, %d", q, o)
+			}
+			waits.await(t, `the other side gave up: "cancelled"`)
+		})
+	}
+}
+
+// program runs a command line in a process of its own, for tests of signals.
+func program(t *testing.T, name string, args ...string) (*exec.Cmd, *running) {
+	t.Helper()
+	r := &running{exit: make(chan int, 1)}
+	cmd := exec.Command(name, args...)
+	cmd.Env = append(os.Environ(), "WORMHOLE_TEST_AS_PROGRAM=1")
+	cmd.Stdout, cmd.Stderr = &r.out, &r.err
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill() })
+	go func() { cmd.Wait(); r.exit <- cmd.ProcessState.ExitCode() }()
+	return cmd, r
+}
+
+func TestSignals(t *testing.T) {
+	url, _ := relaytest.Start(t)
+	send := on(url, "send", "--text", "x")
+	for _, tt := range []struct {
+		signal syscall.Signal
+		exit   int
+		says   bool
+	}{{syscall.SIGINT, 130, true}, {syscall.SIGTERM, 143, false}, {syscall.SIGHUP, 129, false}} {
+		cmd, r := program(t, os.Args[0], send...)
+		r.await(t, "code is")
+		cmd.Process.Signal(tt.signal)
+		if code := r.wait(t); code != tt.exit || strings.Contains(r.err.String(), "Cancelled") != tt.says {
+			t.Errorf("%v: exit %d\n%s", tt.signal, code, &r.err)
+		}
+	}
+
+	// As nohup does.
+	cmd, r := program(t, "sh", append([]string{"-c", `trap "" HUP; exec "$0" "$@"`, os.Args[0]}, send...)...)
+	r.await(t, "code is")
+	cmd.Process.Signal(syscall.SIGHUP)
+	time.Sleep(100 * time.Millisecond)
+	cmd.Process.Signal(syscall.SIGTERM)
+	if code := r.wait(t); code != 143 {
+		t.Errorf("exit %d, though SIGHUP was to be ignored", code)
+	}
+}
+
+// openPTY returns a terminal, and the end that a terminal emulator would have.
+func openPTY(t *testing.T) (emulator, terminal *os.File) {
+	t.Helper()
+	emulator, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
+	if err != nil {
+		t.Skip(err)
+	}
+	t.Cleanup(func() { emulator.Close() })
+	fd := int(emulator.Fd())
+	n, err := unix.IoctlGetInt(fd, unix.TIOCGPTN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.IoctlSetPointerInt(fd, unix.TIOCSPTLCK, 0); err != nil {
+		t.Fatal(err)
+	}
+	terminal, err = os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|syscall.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { terminal.Close() })
+	return emulator, terminal
+}
+
+// TestTypedAhead: an Enter that was meant for something else used to accept a
+// file, because that is the default.
+func TestTypedAhead(t *testing.T) {
+	emulator, terminal := openPTY(t)
+	if _, err := emulator.WriteString("\n"); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{err: new(buffer)}
+	time.AfterFunc(300*time.Millisecond, func() { emulator.WriteString("n\n") })
+	if ok, err := a.ask(t.Context(), terminal, "Accept?", true); err != nil || ok {
+		t.Errorf("ask = %v, %v", ok, err)
+	}
+}
+
+// TestReceiveOnTerminal: the contents of a file could control the terminal.
+func TestReceiveOnTerminal(t *testing.T) {
+	url, _ := relaytest.Start(t)
+	emulator, terminal := openPTY(t)
+	send := start(t, strings.NewReader("a\x1b[2Jb\n"), "", on(url, "send", "-c", "7-a-b", "-")...)
+	recv := startApp(t, &app{in: noInput, out: terminal}, on(url, "receive", "-", "7-a-b")...)
+	if s, r := send.wait(t), recv.wait(t); s != 0 || r != 0 {
+		t.Fatalf("exit %d, %d", s, r)
+	}
+	buf := make([]byte, 100)
+	n, err := emulator.Read(buf)
+	if got := string(buf[:n]); err != nil || got != `a\u{1b}[2Jb`+"\r\n" {
+		t.Errorf("got %q, %v", got, err)
+	}
+}
+
+func TestErrorsAreSafeToShow(t *testing.T) {
+	r := start(t, noInput, "", "send", "\x1b[2J")
+	if code := r.wait(t); code != exitFailure || strings.Contains(r.err.String(), "\x1b") {
+		t.Errorf("exit %d, %q", code, r.err.String())
 	}
 }

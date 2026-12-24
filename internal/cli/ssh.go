@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"os"
@@ -14,7 +15,7 @@ import (
 
 var sshCommand = command{
 	name:     "ssh",
-	synopsis: []string{"[options] --serve", "[options] [user@]<code>"},
+	synopsis: []string{"[options] --serve", "[options] [user@][code]"},
 	summary:  "Log in to the other side with ssh",
 	about: `
 The first form shares the port of this machine's SSH server and shows the code
@@ -26,7 +27,7 @@ key every time, because it has no name to remember it by.`,
 		var serve bool
 		var port string
 		f.bool(&serve, "share this machine's SSH server", "serve")
-		f.string(&port, "22", "port", "with --serve: the SSH server's port", "port")
+		f.string(&port, "", "port", "with --serve: the SSH server's port, if not 22", "port")
 		o.register(f, rendezvous.DefaultAppID+"/ssh")
 		o.registerWords(f)
 		o.registerTransit(f)
@@ -39,7 +40,10 @@ key every time, because it has no name to remember it by.`,
 				if err := o.setCode(nil); err != nil {
 					return err
 				}
-				return o.hostTunnel(ctx, a, port, func(code string) string { return "wormhole ssh [user@]" + code })
+				return o.hostTunnel(ctx, a, cmp.Or(port, "22"), func(code string) string { return "wormhole ssh [user@]" + code })
+			}
+			if port != "" {
+				return usagef("--port goes with --serve")
 			}
 			var user string
 			if len(args) > 0 {
@@ -48,14 +52,14 @@ key every time, because it has no name to remember it by.`,
 					args[0] = args[0][i+1:]
 				}
 				if args[0] == "" {
-					args = args[1:] // `user@`, with --code
+					args = args[1:]
 				}
 			}
 			if err := o.setCode(args); err != nil {
 				return err
 			}
-			if o.code == "" {
-				return usagef("name the code to connect to, or use --serve to share this machine's SSH server")
+			if err := o.needCode(ctx, a); err != nil {
+				return err
 			}
 			return o.runSSH(ctx, a, user)
 		}
@@ -69,6 +73,8 @@ func (o *sessionOptions) runSSH(ctx context.Context, a *app, user string) error 
 	}
 	cmd := exec.CommandContext(ctx, "ssh", o.sshArgs(self, user)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = a.in, a.out, a.err
+	// ssh has the user's shell run the ProxyCommand, and we quote for sh.
+	cmd.Env = append(os.Environ(), "SHELL=/bin/sh", codeVariable+"="+o.code)
 	// Let ssh put the terminal back in order.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 5 * time.Second
@@ -83,7 +89,7 @@ func (o *sessionOptions) runSSH(ctx context.Context, a *app, user string) error 
 // sshArgs returns the arguments that make ssh connect through self.
 func (o *sessionOptions) sshArgs(self, user string) []string {
 	proxy := []string{self, "tunnel", "--stdio",
-		"--relay-url", o.relayURL, "--transit-helper", o.transit, "--appid", o.appID, "--code", o.code}
+		"--relay-url", o.relayURL, "--transit-helper", o.transit, "--appid", o.appID}
 	if o.silent {
 		proxy = append(proxy, "--silent")
 	}
@@ -94,11 +100,17 @@ func (o *sessionOptions) sshArgs(self, user string) []string {
 		// would vouch for one machine with the key of another.
 		"UserKnownHostsFile=/dev/null",
 		"GlobalKnownHostsFile=/dev/null",
+		"IgnoreUnknown=KnownHostsCommand", // which is new in OpenSSH 8.5
+		"KnownHostsCommand=none",
+		"VerifyHostKeyDNS=no",
 		"StrictHostKeyChecking=ask",
 		"ControlPath=none",
 		// What the configuration allows for every host isn't meant for this one.
 		"ForwardAgent=no",
 		"ForwardX11=no",
+		"ClearAllForwardings=yes",
+		"Tunnel=no",
+		"PermitLocalCommand=no",
 	}
 	var args []string
 	for _, opt := range options {

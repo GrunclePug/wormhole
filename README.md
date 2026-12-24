@@ -81,7 +81,7 @@ There is no configuration file. Options can stand before or after other argument
 | | `--appid` | depends on the command | Application ID, the same on both sides |
 | | `-s`, `--silent` | off | Print only what matters to a script |
 | | `-q`, `--hide-progress` | off | Show no progress bar (`send`, `receive`) |
-| | `--text` | | Send this text (`send`) |
+| | `--text` | | Send this text, or with `-`, the text on standard input (`send`) |
 | | `--qr` | off | Also show the code as a QR code, for phone apps (`send`) |
 | | `-o`, `--output-file` | the sender's name for it | Where to store it: a new name, or a directory (`receive`) |
 | | `-y`, `--accept-file` | off | Accept without asking (`receive`) |
@@ -93,13 +93,15 @@ There is no configuration file. Options can stand before or after other argument
 | | `--host` | `127.0.0.1` | Address to listen on (`relay`) |
 | | `--ws-port` | `4000` | Port of the mailbox server (`relay`) |
 | | `--transit-port` | `4001` | Port of the transit relay (`relay`) |
+| `WORMHOLE_CODE` | | | The code from the other side, for commands that otherwise ask for it. Other users of the machine can see a command line, but not this |
+| `TMPDIR` | | `/var/tmp` | Where `send` keeps a packed directory or its standard input until the other side has it |
 | `NO_COLOR` | | | Set it to turn off colors in `chat` |
 
 ## Receiving Files
 
 `receive` asks before it stores anything. The sender only suggests a name: it always ends up in the current directory, or the one given with `-o`, and never replaces a file unless you agree or name that file with `-o` yourself. With `-y`, it doesn't ask, and refuses if the name is taken.
 
-If a transfer of a file breaks off, what arrived stays in `<name>.wormhole-part`. Send the file again and receive it with `--resume` to continue from there. This needs this program on both sides.
+If a transfer of a file breaks off, what arrived stays in `<name>.wormhole-part`. Send the file again and receive it with `--resume` to continue from there. This needs this program on both sides. A directory has to start over.
 
 ## Tunnels and SSH
 
@@ -116,6 +118,8 @@ wormhole tunnel --listen 8080 4-purple-sausages
 ```
 
 The other side can connect to that one address as often as it likes until one of the two presses Ctrl+C. Both forms use the loopback interface unless you name another address, such as `192.0.2.5:3000` to share a port of another machine, or `--listen 0.0.0.0:8080` to let others use your end.
+
+Other users of the machine that listens can connect to the port too, even on the loopback interface. And to the shared service, every connection seems to come from its own machine, so don't share one that trusts local connections with someone you don't trust.
 
 `wormhole ssh --serve` shares the SSH server, and `wormhole ssh user@4-purple-sausages` logs in through it. The server still asks for a key or password. ssh asks you to confirm the server's host key each time, because these connections have no name to remember it by.
 

@@ -2,6 +2,7 @@ package menu
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"regexp"
 	"slices"
@@ -85,7 +86,8 @@ func TestChoosing(t *testing.T) {
 		{"asks again", []string{enter, enter, "\r", "f\r", "\r", "what\r", "n\r", enter, " ", "q", "q"}, []string{"send", "f"}},
 		{"dashes", []string{enter, enter, "-f\r", "-x\r", "\r", enter, " ", "q", "q"}, []string{"send", "--code=-x", "--", "-f"}},
 		{"no questions", []string{"1", enter, "2", enter, enter, " ", "q", "q"}, []string{"plain"}},
-		{"typed ahead", []string{"\r2\r", "r", " ", "\x03"}, []string{"plain"}},
+		{"typed ahead", []string{"\r2\r", enter, " ", "\x03"}, []string{"plain"}},
+		{"arrow keys at the end", []string{enter, "2", enter, down, "x", "\x1b[D", enter, enter, " ", "q", "q"}, []string{"plain"}},
 		{"Ctrl+C in a question", []string{enter, enter, "f\r", "\x03", "q", "q"}, nil},
 		{"Ctrl+C in the menu", []string{"\x03", enter}, nil},
 		{"back out", []string{enter, down, enter, "q", "\x1b", "\x1b", enter}, nil},
@@ -105,7 +107,7 @@ func TestChoosing(t *testing.T) {
 }
 
 func TestCopyAndFailure(t *testing.T) {
-	s := play(t, errors.New("exit status 1"), "\r", "2", "\r", "c", "r", " ", "q", "q")
+	s := play(t, errors.New("exit status 1"), "\r", "2", "\r", "c", "\r", " ", "q", "q")
 	if len(s.copied) != 1 || s.copied[0] != "wormhole plain" {
 		t.Errorf("copied %q", s.copied)
 	}
@@ -138,6 +140,24 @@ func TestViewFits(t *testing.T) {
 	for _, want := range []string{"✦  WORMHOLE  ✦", "▸ [1] Send →", "[2] Relay", "Submenu"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("no %q in\n%s", want, text)
+		}
+	}
+}
+
+// TestSelectionIsVisible: on a short terminal the list used to be cut off.
+func TestSelectionIsVisible(t *testing.T) {
+	root := &Item{Title: "Menu"}
+	for i := range 9 {
+		root.Items = append(root.Items, &Item{Title: fmt.Sprintf("Item %d", i)})
+	}
+	for _, height := range []int{24, 19, 18, 12, 8} {
+		m := &menu{path: []level{{item: root}}}
+		for i := range root.Items {
+			view := m.view(80, height)
+			if text := strings.Join(view, "\n"); len(view) > height || !strings.Contains(text, fmt.Sprintf("▸ [%d]", i+1)) || !strings.Contains(text, "Back") {
+				t.Errorf("height %d, item %d:\n%s", height, i, text)
+			}
+			m.update(keyDown)
 		}
 	}
 }

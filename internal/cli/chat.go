@@ -21,7 +21,7 @@ var listenCommand = command{
 	name:     "listen",
 	synopsis: []string{"[options] [code]"},
 	summary:  "Print the lines that the other side sends with chat",
-	about:    "With --silent, its standard output is exactly what the other side sent.",
+	about:    "With --silent, its standard output is only the lines that the other side sent.",
 	setup:    func(f *flags) runFunc { return setupChat(f, true) },
 }
 
@@ -53,7 +53,7 @@ func setupChat(f *flags, receiveOnly bool) runFunc {
 			return err
 		}
 		return chat.Run(ctx, sess, chat.Options{
-			In: a.in, Out: a.out, Status: a.err, Silent: o.silent, ReceiveOnly: receiveOnly,
+			In: a.in, Interactive: isTerminal(a.in), Out: a.out, Status: a.err, Silent: o.silent, ReceiveOnly: receiveOnly,
 		})
 	}
 }

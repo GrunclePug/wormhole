@@ -54,6 +54,9 @@ func (o *sessionOptions) sendClip(ctx context.Context, a *app) (err error) {
 	if err != nil {
 		return err
 	}
+	if err := transfer.CheckText(text); err != nil {
+		return err
+	}
 	sess, err := o.host(ctx, a, func(code string) string { return "wormhole clip receive " + code })
 	if err != nil {
 		return err
