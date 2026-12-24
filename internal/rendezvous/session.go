@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/grunclepug/wormhole/pkg/crypto/spake2"
+	"github.com/grunclepug/wormhole/internal/crypto/spake2"
 )
 
 var (

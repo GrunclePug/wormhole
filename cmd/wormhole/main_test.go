@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/grunclepug/wormhole/pkg/rendezvous"
+	"github.com/grunclepug/wormhole/internal/rendezvous"
 )
 
 type mockRelayServer struct {
@@ -515,4 +515,3 @@ func TestCLIZeroMode(t *testing.T) {
 		t.Fatalf("received text mismatch: got %q, want 'zero mode transfer'", buf.String())
 	}
 }
-

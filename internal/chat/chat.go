@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/grunclepug/wormhole/pkg/rendezvous"
+	"github.com/grunclepug/wormhole/internal/rendezvous"
 )
 
 // Message represents a chat protocol frame exchanged over Wormhole.

@@ -16,16 +16,19 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/grunclepug/wormhole/pkg/chat"
-	"github.com/grunclepug/wormhole/pkg/clip"
-	"github.com/grunclepug/wormhole/pkg/relay"
-	"github.com/grunclepug/wormhole/pkg/rendezvous"
-	"github.com/grunclepug/wormhole/pkg/transfer"
-	"github.com/grunclepug/wormhole/pkg/transit"
-	"github.com/grunclepug/wormhole/pkg/tunnel"
+	"github.com/grunclepug/wormhole/internal/chat"
+	"github.com/grunclepug/wormhole/internal/clip"
+	"github.com/grunclepug/wormhole/internal/relay"
+	"github.com/grunclepug/wormhole/internal/rendezvous"
+	"github.com/grunclepug/wormhole/internal/transfer"
+	"github.com/grunclepug/wormhole/internal/transit"
+	"github.com/grunclepug/wormhole/internal/tunnel"
 	"github.com/hashicorp/yamux"
 	"github.com/skip2/go-qrcode"
 )
+
+// Version is set at build time with -ldflags "-X main.Version=...".
+var Version = "dev"
 
 func printUsage() {
 	fmt.Fprintf(os.Stderr, `Usage:
@@ -140,6 +143,9 @@ func main() {
 		err = runSSH(ctx, append([]string{"--serve"}, args...))
 	case "relay":
 		err = runRelay(ctx, args)
+	case "version", "--version":
+		fmt.Println("wormhole", Version)
+		return
 	case "help", "-h", "--help":
 		printUsage()
 		return

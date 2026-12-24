@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grunclepug/wormhole/pkg/transit"
+	"github.com/grunclepug/wormhole/internal/transit"
 )
 
 func TestRecordPipeFraming(t *testing.T) {

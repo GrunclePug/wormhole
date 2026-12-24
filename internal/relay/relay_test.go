@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grunclepug/wormhole/pkg/relay"
-	"github.com/grunclepug/wormhole/pkg/rendezvous"
+	"github.com/grunclepug/wormhole/internal/relay"
+	"github.com/grunclepug/wormhole/internal/rendezvous"
 )
 
 func TestEmbeddedRelayE2E(t *testing.T) {

@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/grunclepug/wormhole/pkg/rendezvous"
+	"github.com/grunclepug/wormhole/internal/rendezvous"
 )
 
 type mockRelayServer struct {

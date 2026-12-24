@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/grunclepug/wormhole/pkg/rendezvous"
+	"github.com/grunclepug/wormhole/internal/rendezvous"
 )
 
 func TestWordlistChooseWords(t *testing.T) {

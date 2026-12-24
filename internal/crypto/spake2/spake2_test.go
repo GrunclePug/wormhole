@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"filippo.io/edwards25519"
-	"github.com/grunclepug/wormhole/pkg/crypto/spake2"
+	"github.com/grunclepug/wormhole/internal/crypto/spake2"
 )
 
 func scalarFromInt(val int64) *edwards25519.Scalar {

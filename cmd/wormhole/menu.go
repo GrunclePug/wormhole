@@ -7,8 +7,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/grunclepug/wormhole/pkg/clip"
-	"github.com/grunclepug/wormhole/pkg/menu"
+	"github.com/grunclepug/wormhole/internal/clip"
+	"github.com/grunclepug/wormhole/internal/menu"
 )
 
 func runMenu(ctx context.Context, _ []string) error {

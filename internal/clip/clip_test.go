@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/grunclepug/wormhole/pkg/clip"
+	"github.com/grunclepug/wormhole/internal/clip"
 )
 
 func TestClipboardBasic(t *testing.T) {

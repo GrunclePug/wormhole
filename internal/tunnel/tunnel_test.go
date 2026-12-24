@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/grunclepug/wormhole/pkg/relay"
-	"github.com/grunclepug/wormhole/pkg/rendezvous"
-	"github.com/grunclepug/wormhole/pkg/transit"
-	"github.com/grunclepug/wormhole/pkg/tunnel"
+	"github.com/grunclepug/wormhole/internal/relay"
+	"github.com/grunclepug/wormhole/internal/rendezvous"
+	"github.com/grunclepug/wormhole/internal/transit"
+	"github.com/grunclepug/wormhole/internal/tunnel"
 	"github.com/hashicorp/yamux"
 )
 

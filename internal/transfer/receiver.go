@@ -12,8 +12,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/grunclepug/wormhole/pkg/rendezvous"
-	"github.com/grunclepug/wormhole/pkg/transit"
+	"github.com/grunclepug/wormhole/internal/rendezvous"
+	"github.com/grunclepug/wormhole/internal/transit"
 )
 
 var (

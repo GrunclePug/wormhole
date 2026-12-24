@@ -12,7 +12,7 @@ func (m *MenuController) renderMenu(width int) {
 	for _, menu := range m.stack {
 		breadcrumbs = append(breadcrumbs, menu.Title)
 	}
-	trail := strings.Join(breadcrumbs, " " + AnsiYellow + "▸" + AnsiReset + " ")
+	trail := strings.Join(breadcrumbs, " "+AnsiYellow+"▸"+AnsiReset+" ")
 
 	// Banner
 	bannerText := "✦  MAGIC WORMHOLE  ✦"
