@@ -238,7 +238,7 @@ func TestChatInputFails(t *testing.T) {
 func TestInstructions(t *testing.T) {
 	url, _ := relaytest.Start(t)
 	send := start(t, noInput, "", on(url, "send", "--text", "x", "--verify", "--appid", "my app")...)
-	want := `(?m)^    wormhole receive \S+ --relay-url ` + url + ` --appid 'my app' --verify$`
+	want := `(?m)^    wormhole receive \S+ --relay-url ` + url + ` --transit-helper tcp:127\.0\.0\.1:1 --appid 'my app' --verify$`
 	send.await(t, want)
 	send.stop()
 	send.wait(t)

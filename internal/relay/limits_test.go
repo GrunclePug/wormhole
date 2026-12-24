@@ -92,7 +92,8 @@ func TestOneClientCannotFillTheRelay(t *testing.T) {
 	for i := range 5 {
 		c := join(t, s, "c", fmt.Sprint(10+i))
 		culprits = append(culprits, c)
-		for c.add("x", 1000) == nil {
+		for range 4 {
+			c.add("x", 1000)
 		}
 	}
 	if err := victim.add("y", 500); err != nil {
@@ -103,6 +104,13 @@ func TestOneClientCannotFillTheRelay(t *testing.T) {
 	}
 	if !culprits[0].gone {
 		t.Error("the largest mailbox is still there")
+	}
+	// Nor can one with a single mailbox.
+	for last := culprits[4]; last.box != nil; {
+		last.add("x", 1000)
+	}
+	if victim.gone {
+		t.Error("the victim is gone")
 	}
 	s.check(t)
 }
@@ -134,17 +142,44 @@ func TestOnlyTheLargestMailboxGoes(t *testing.T) {
 		}
 		others = append(others, m)
 	}
-	newcomer := join(t, s, "a", "9")
+	newcomer, peer := join(t, s, "a", "9"), join(t, s, "b", "9")
 	if err := newcomer.add("x", 7500); !errors.Is(err, errFull) {
 		t.Errorf("a large message: %v", err)
+	}
+	if newcomer.gone || !peer.gone { // which would wait for the message
+		t.Errorf("disconnected: %v, %v", newcomer.gone, peer.gone)
 	}
 	for i, m := range others {
 		if m.gone {
 			t.Errorf("mailbox %d went", i)
 		}
 	}
-	if err := newcomer.add("x", 3000); err != nil || newcomer.gone {
+	if err := join(t, s, "a", "9").add("x", 1000); err != nil {
 		t.Errorf("a small message: %v", err)
+	}
+	s.check(t)
+}
+
+// TestAbandonedMailboxesGoFirst: many small ones used to push out whoever had a
+// larger one, though they were still using it.
+func TestAbandonedMailboxesGoFirst(t *testing.T) {
+	s := newMailboxServer()
+	s.limits.stored = 20_000
+	a, b := join(t, s, "a", "1"), join(t, s, "b", "1")
+	for i := range 100 {
+		c := join(t, s, "c", fmt.Sprint(10+i))
+		if err := c.add("x", 1000); err != nil {
+			t.Fatal(err)
+		}
+		s.disconnect(c.client)
+		if i%10 == 0 {
+			if err := a.add("x", 500); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if a.gone || b.gone || b.take() != "xxxxxxxxxx" {
+		t.Error("the mailbox in use is gone")
 	}
 	s.check(t)
 }

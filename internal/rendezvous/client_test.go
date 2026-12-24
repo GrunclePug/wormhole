@@ -101,3 +101,16 @@ func TestSilentServer(t *testing.T) {
 		}
 	}
 }
+
+// TestRefusedMessage: Flush used to look only at whether the server had the last
+// message.
+func TestRefusedMessage(t *testing.T) {
+	c := newClient("", "")
+	c.sent = "2"
+	c.handle(serverMsg{Type: "message", Side: c.side, Phase: "0"})
+	c.handle(serverMsg{Type: "error", Error: "full"})
+	c.handle(serverMsg{Type: "message", Side: c.side, Phase: "2"})
+	if err := c.flush(t.Context()); err == nil || !strings.Contains(err.Error(), "full") {
+		t.Errorf("flush = %v", err)
+	}
+}

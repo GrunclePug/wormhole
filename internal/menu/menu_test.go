@@ -81,7 +81,7 @@ func TestChoosing(t *testing.T) {
 		keys []string
 		want []string
 	}{
-		{"answers", []string{enter, enter, "~/my file\r", "7-a-b\r", "y\r", enter, " ", "q", "q"}, []string{"send", "--code", "7-a-b", "--qr", "/home/someone/my file"}},
+		{"answers", []string{enter, enter, "~/link/../my file\r", "7-a-b\r", "y\r", enter, " ", "q", "q"}, []string{"send", "--code", "7-a-b", "--qr", "/home/someone/link/../my file"}},
 		{"defaults", []string{down, enter, enter, enter, " ", "q"}, []string{"relay", "--host", "127.0.0.1"}},
 		{"asks again", []string{enter, enter, "\r", "f\r", "\r", "what\r", "n\r", enter, " ", "q", "q"}, []string{"send", "f"}},
 		{"dashes", []string{enter, enter, "-f\r", "-x\r", "\r", enter, " ", "q", "q"}, []string{"send", "--code=-x", "--", "-f"}},

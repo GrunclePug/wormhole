@@ -166,6 +166,9 @@ func (o *sessionOptions) forOtherSide() string {
 	if o.relayURL != rendezvous.DefaultRelayURL {
 		args = append(args, "--relay-url", o.relayURL)
 	}
+	if o.transit != "" && o.transit != transit.DefaultRelay {
+		args = append(args, "--transit-helper", o.transit)
+	}
 	if o.appID != o.usualAppID {
 		args = append(args, "--appid", o.appID)
 	}

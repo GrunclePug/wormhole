@@ -37,7 +37,7 @@ func partialPath(dest string) string {
 	if base[:n]+partialSuffix == base {
 		n-- // or it would be dest itself
 	}
-	for n < len(base) && !utf8.RuneStart(base[n]) {
+	for n > 0 && n < len(base) && !utf8.RuneStart(base[n]) {
 		n--
 	}
 	return filepath.Join(dir, base[:n]+partialSuffix)
@@ -138,8 +138,8 @@ func resumePart(ctx context.Context, dest string, size int64) (*partFile, error)
 	p := &partFile{f: f, path: path, hasher: sha256.New()}
 	if st.Size() == 0 || st.Size() > size {
 		err = fmt.Errorf("%q doesn't fit the offered file", path)
-	} else {
-		p.size, err = io.Copy(p.hasher, ctxReader{ctx, f})
+	} else if p.size, err = io.Copy(p.hasher, ctxReader{ctx, f}); err == nil && p.size != st.Size() {
+		err = fmt.Errorf("another program is changing %q", path)
 	}
 	if err != nil {
 		f.Close()

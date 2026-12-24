@@ -28,6 +28,10 @@ const (
 	typeLeave = "leave"
 )
 
+// quitTimeout is how long the server may take to confirm that it has everything,
+// if a user is waiting for that. A variable for the tests.
+var quitTimeout = 10 * time.Second
+
 type message struct {
 	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
@@ -137,9 +141,18 @@ func Run(ctx context.Context, sess *rendezvous.Session, opts Options) error {
 		lines, readErr = nil, nil
 		left = make(chan error, 1)
 		go func() {
+			ctx := ctx
+			if opts.Interactive {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, quitTimeout)
+				defer cancel()
+			}
 			err := send(ctx, sess, message{Type: typeLeave})
 			if err == nil {
 				err = sess.Flush(ctx)
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				err = errors.New("the relay does not answer, so the other side may not get your last messages")
 			}
 			left <- err
 		}()

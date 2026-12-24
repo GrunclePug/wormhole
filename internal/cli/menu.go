@@ -51,7 +51,8 @@ func menuArgs() (args []string, ok bool) {
 		return nil, false
 	}
 	os.Unsetenv(argsVariable) // it isn't for the programs that we start
-	return args, json.Unmarshal([]byte(v), &args) == nil
+	err := json.Unmarshal([]byte(v), &args)
+	return args, err == nil
 }
 
 // runSelf runs another wormhole. It gets Ctrl+C and the terminal to itself,

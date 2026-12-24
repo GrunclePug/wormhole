@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
@@ -645,6 +647,65 @@ func TestPipeHalfClose(t *testing.T) {
 	go host.Forward(ctx, target(t, func(c *net.TCPConn) {}), io.Discard)
 	if err := client.Pipe(ctx, endless{}, io.Discard, false); err != errBrokeOff {
 		t.Errorf("target closed: %v", err)
+	}
+}
+
+// TestPipeOnOneSocket: socat, for example, gives a program one socket for both
+// standard input and output. Whoever is at its other end has to see ours end.
+func TestPipeOnOneSocket(t *testing.T) {
+	ctx := testContext(t)
+	host, client := connectPair(t, ctx)
+	go host.Forward(ctx, target(t, func(c *net.TCPConn) { io.WriteString(c, "bye") }), io.Discard)
+
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd, err := syscall.Dup(fds[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, out, caller := os.NewFile(uintptr(fds[0]), "in"), os.NewFile(uintptr(fd), "out"), os.NewFile(uintptr(fds[1]), "caller")
+	defer in.Close()
+	go func() {
+		defer caller.Close()
+		if got, err := io.ReadAll(caller); err != nil || string(got) != "bye" {
+			t.Errorf("got %q, %v", got, err)
+		}
+	}()
+	done := make(chan error, 1)
+	go func() { done <- client.Pipe(ctx, in, out, false) }()
+	if err := waitFor(t, "Pipe", done); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestPipeLosesTheTarget: nobody looks at the end of a target that has nothing
+// more to say. The first case used to count as a success, the second to hang.
+func TestPipeLosesTheTarget(t *testing.T) {
+	ctx := testContext(t)
+	for _, inputEnds := range []bool{true, false} {
+		host, client := connectPair(t, ctx)
+		gone := make(chan struct{})
+		go host.Forward(ctx, target(t, func(c *net.TCPConn) {
+			c.CloseWrite()
+			time.Sleep(50 * time.Millisecond) // or the reset overtakes the end
+			c.SetLinger(0)
+			c.Close()
+			close(gone)
+		}), io.Discard)
+		in, inW := io.Pipe()
+		defer inW.Close()
+		done := make(chan error, 1)
+		go func() { done <- client.Pipe(ctx, in, io.Discard, false) }()
+		<-gone
+		io.WriteString(inW, "too late")
+		if inputEnds {
+			inW.Close()
+		}
+		if err := waitFor(t, "Pipe", done); err != errBrokeOff {
+			t.Errorf("input ends: %v; got %v", inputEnds, err)
+		}
 	}
 }
 

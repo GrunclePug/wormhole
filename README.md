@@ -138,7 +138,7 @@ Then give the clients on both sides its address:
 wormhole send --relay-url ws://relay.example:4000/v1 --transit-helper tcp:relay.example:4001 photo.jpg
 ```
 
-`chat` and `clip` need only the first option. The relay works with other Magic Wormhole clients too. It keeps everything in memory, has no accounts, and serves everyone who can reach it. Each of its two ports takes 4,096 connections at a time, and 256 from one address.
+`chat` and `clip` need only the first option. The relay works with other Magic Wormhole clients too. It keeps everything in memory, has no accounts, and serves everyone who can reach it. Each of its two ports takes 4,096 connections at a time, and 256 from one address or IPv6 /64 network. Only its own machine is exempt, so that a proxy can run there.
 
 ## Security
 

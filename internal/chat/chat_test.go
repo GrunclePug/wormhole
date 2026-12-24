@@ -131,11 +131,11 @@ func TestSilentPipe(t *testing.T) {
 	}
 }
 
-// TestSlowConnection: a chat used to end as soon as the last line was on its way.
-// Closing the connection could then cut it off, and nobody noticed.
-func TestSlowConnection(t *testing.T) {
-	var slow sync.Mutex // while locked, nothing gets through
-	ctx, sa, sb := newSessionsVia(t, func(url string) string {
+// newSlowSessions is newSessions, but nothing that a sends gets through while slow
+// is locked.
+func newSlowSessions(t *testing.T) (ctx context.Context, a, b *rendezvous.Session, slow *sync.Mutex) {
+	slow = new(sync.Mutex)
+	ctx, a, b = newSessionsVia(t, func(url string) string {
 		addr := strings.TrimSuffix(strings.TrimPrefix(url, "ws://"), "/v1")
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -166,6 +166,13 @@ func TestSlowConnection(t *testing.T) {
 		}()
 		return "ws://" + ln.Addr().String() + "/v1"
 	})
+	return ctx, a, b, slow
+}
+
+// TestSlowConnection: a chat used to end as soon as the last line was on its way.
+// Closing the connection could then cut it off, and nobody noticed.
+func TestSlowConnection(t *testing.T) {
+	ctx, sa, sb, slow := newSlowSessions(t)
 	a, b := start(ctx, sa, true, false), start(ctx, sb, true, true)
 	slow.Lock()
 	io.WriteString(a.in, "one\ntwo\n")
@@ -180,6 +187,20 @@ func TestSlowConnection(t *testing.T) {
 	b.expect(t, "two")
 	if err := errors.Join(a.wait(t), b.wait(t)); err != nil {
 		t.Error(err)
+	}
+}
+
+// TestQuitWithoutAnswer: a user who leaves doesn't want to wait forever.
+func TestQuitWithoutAnswer(t *testing.T) {
+	defer func(d time.Duration) { quitTimeout = d }(quitTimeout)
+	quitTimeout = 200 * time.Millisecond
+	ctx, sa, _, slow := newSlowSessions(t)
+	a := startWith(ctx, sa, Options{Interactive: true})
+	slow.Lock()
+	defer slow.Unlock()
+	io.WriteString(a.in, "/quit\n")
+	if err := a.wait(t); err == nil || !strings.Contains(err.Error(), "does not answer") {
+		t.Errorf("got %v", err)
 	}
 }
 

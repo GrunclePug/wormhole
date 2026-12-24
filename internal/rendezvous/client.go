@@ -62,6 +62,7 @@ type client struct {
 	pendingN  int                    // bytes in pending
 	sent      string                 // the phase of our last message
 	stored    string                 // the last of ours that the server has
+	refused   bool                   // the server didn't take something of ours
 }
 
 func randomHex(n int) string {
@@ -252,6 +253,7 @@ func (c *client) handle(msg serverMsg) {
 		c.pending[msg.Phase] = m
 		c.pendingN += m.cost()
 	case "error":
+		c.refused = true
 		if c.err == nil {
 			c.err = relayError(msg.Error)
 		}
@@ -314,7 +316,7 @@ func (c *client) add(ctx context.Context, phase string, body []byte) error {
 
 // flush waits until the server has our last message, and so all of them.
 func (c *client) flush(ctx context.Context) error {
-	return c.await(ctx, func() bool { return c.stored == c.sent })
+	return c.await(ctx, func() bool { return c.stored == c.sent && !c.refused })
 }
 
 // receive takes the peer's message for a phase, waiting for it if need be.

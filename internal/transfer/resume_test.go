@@ -192,6 +192,7 @@ func TestPartialPath(t *testing.T) {
 		"/a/" + strings.Repeat("é", 127):         "/a/" + strings.Repeat("é", 120) + partialSuffix,
 		strings.Repeat("a", 241) + partialSuffix: strings.Repeat("a", 240) + partialSuffix,
 		"f" + partialSuffix:                      "f" + partialSuffix + partialSuffix,
+		strings.Repeat("\x80", 250):              partialSuffix,
 	} {
 		got := partialPath(in)
 		if got == in {

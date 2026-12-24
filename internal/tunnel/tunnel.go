@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -282,38 +283,31 @@ func (t *Tunnel) Pipe(ctx context.Context, in io.Reader, out io.Writer, isUser b
 	if err != nil {
 		return t.ended(ctx)
 	}
+	defer ys.Close()
 	s := newStream(ys, func() {})
-	defer s.Close()
 	// Nothing can interrupt a read from in, so this may outlive us.
-	sent := make(chan error, 1)
+	sendErr := make(chan error, 1)
 	go func() {
 		_, err := io.Copy(s, in)
 		if err == nil {
 			err = s.CloseWrite()
 		}
-		sent <- err
 		if err != nil {
-			_ = s.Close() // the other side then does the same
+			sendErr <- err
+			_ = ys.Close() // the other side then does the same
 		}
 	}()
 
 	if _, err = io.Copy(out, s); err == nil && !isUser {
+		if f, ok := out.(*os.File); ok {
+			// If in is the same socket, closing out alone wouldn't end it.
+			_ = syscall.Shutdown(int(f.Fd()), syscall.SHUT_WR) // fails for anything else
+		}
 		if c, ok := out.(io.Closer); ok {
 			_ = c.Close()
 		}
-		select {
-		case err = <-sent:
-		case <-t.ctx.Done():
+		if <-s.closed; !s.delivered {
 			err = errBrokeOff
-		}
-		if err == nil {
-			// The host closes the stream when the target has everything.
-			select {
-			case <-s.closed:
-				return nil
-			case <-t.ctx.Done():
-				err = errBrokeOff
-			}
 		}
 	}
 	switch {
@@ -321,8 +315,8 @@ func (t *Tunnel) Pipe(ctx context.Context, in io.Reader, out io.Writer, isUser b
 		return t.ended(ctx)
 	case err == errBrokeOff:
 		select {
-		case why := <-sent:
-			if why != nil && why != errBrokeOff {
+		case why := <-sendErr:
+			if why != errBrokeOff {
 				return why // reading in failed
 			}
 		default:

@@ -241,12 +241,13 @@ func (c *client) send(ctx context.Context, v any) error {
 func (c *client) write(ctx context.Context, data []byte) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	timeout := time.AfterFunc(writeTimeout, cancel)
-	defer timeout.Stop()
+	// This waits for the end of another message, which has timeouts of its own.
 	w, err := c.conn.Writer(ctx, websocket.MessageText)
 	if err != nil {
 		return err
 	}
+	timeout := time.AfterFunc(writeTimeout, cancel)
+	defer timeout.Stop()
 	// In pieces, so that answers to pings can go in between.
 	for chunk := range slices.Chunk(data, chunkSize) {
 		timeout.Reset(writeTimeout)
@@ -461,17 +462,11 @@ func (s *mailboxServer) add(c *client, req request) error {
 	}
 	box := c.box
 	s.trim(box)
-	if box.size+len(msg) > s.limits.mailbox {
+	if !s.makeRoom(box, len(msg)) {
+		// Without this message, the other side would wait forever for it.
+		s.unlisten(c)
+		s.deleteMailbox(key{c.app, c.mailboxID})
 		return errFull
-	}
-	// If someone fills up the relay, it is their mailbox that has to go. If
-	// that is this one, it gets no more.
-	for s.stored+len(msg) > s.limits.stored {
-		k, size := s.largest()
-		if box.size+len(msg) >= size {
-			return errFull
-		}
-		s.deleteMailbox(k)
 	}
 	box.log = append(box.log, msg)
 	box.size += len(msg)
@@ -481,6 +476,26 @@ func (s *mailboxServer) add(c *client, req request) error {
 		l.nudge()
 	}
 	return nil
+}
+
+// makeRoom makes room for n more bytes in box. If someone fills up the relay,
+// mailboxes that nobody is connected to have to go first, and then the largest.
+// It returns false if that is this one.
+func (s *mailboxServer) makeRoom(box *mailbox, n int) bool {
+	if box.size+n > s.limits.mailbox {
+		return false
+	}
+	for s.stored+n > s.limits.stored {
+		if s.dropAbandoned() {
+			continue
+		}
+		k, size := s.largest()
+		if box.size+n >= size {
+			return false
+		}
+		s.deleteMailbox(k)
+	}
+	return true
 }
 
 func (s *mailboxServer) largest() (largest key, size int) {
