@@ -6,11 +6,13 @@ package rendezvous
 import (
 	"context"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -91,6 +93,11 @@ func newClient(relayURL, appID string) *client {
 func (c *client) connect(ctx context.Context) error {
 	dialCtx, stop := context.WithTimeout(ctx, serverTimeout)
 	defer stop()
+	if strings.HasPrefix(c.relayURL, "wss:") {
+		// Checking the server's certificate needs all those that the system
+		// trusts. Reading them takes long enough to do it during the dial.
+		go x509.SystemCertPool()
+	}
 	conn, _, err := websocket.Dial(dialCtx, c.relayURL, nil)
 	if err != nil {
 		return fmt.Errorf("connecting to relay %s: %w", c.relayURL, err)

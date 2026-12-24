@@ -2,14 +2,20 @@ package rendezvous
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/grunclepug/wormhole/internal/crypto/spake2"
 )
 
 // TestPingDuringLargeMessage: servers drop a client that doesn't answer their
@@ -99,6 +105,82 @@ func TestSilentServer(t *testing.T) {
 				t.Errorf("after %q: %v", says, err)
 			}
 		}
+	}
+}
+
+// TestRelease: the release of the nameplate must not hold up the key exchange,
+// and has to come by itself even if the peer then falls silent.
+func TestRelease(t *testing.T) {
+	defer func(d time.Duration) { releaseDelay = d }(releaseDelay)
+	releaseDelay = 200 * time.Millisecond
+	peer, err := spake2.NewSPAKE2Symmetric([]byte("7-a"), []byte("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pake, err := peer.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pakeBody := hex.EncodeToString(fmt.Appendf(nil, `{"pake_v1":"%x"}`, pake))
+
+	got := make(chan string, 10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(got)
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		say := func(format string, args ...any) {
+			c.Write(r.Context(), websocket.MessageText, fmt.Appendf(nil, format, args...))
+		}
+		say(`{"type":"welcome","welcome":{}}`)
+		for {
+			_, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var m struct{ Type, Phase string }
+			if err := json.Unmarshal(data, &m); err != nil {
+				return
+			}
+			switch m.Type {
+			case "claim":
+				say(`{"type":"claimed","mailbox":"m"}`)
+			case "open":
+				say(`{"type":"message","side":"x","phase":"pake","body":"%s"}`, pakeBody)
+			case "close":
+				say(`{"type":"closed"}`)
+			}
+			got <- strings.TrimSpace(m.Type + " " + m.Phase)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	s, err := NewSessionWithCode(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), "test", "7-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = s.EstablishKey(ctx) // the peer never confirms the key
+	}()
+	for _, want := range []string{"bind", "claim", "open", "add pake", "add version", "release"} {
+		if msg := <-got; msg != want {
+			t.Fatalf("the server got %q, want %q", msg, want)
+		}
+	}
+	cancel()
+	<-done
+	var rest []string
+	for msg := range got {
+		rest = append(rest, msg)
+	}
+	if !slices.Equal(rest, []string{"close"}) {
+		t.Errorf("after the release, the server got %q", rest)
 	}
 }
 

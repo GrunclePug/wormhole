@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/grunclepug/wormhole/internal/crypto/spake2"
 )
@@ -28,6 +29,12 @@ const (
 	MoodErrory = "errory"
 	MoodScary  = "scary"
 )
+
+// releaseDelay is how long we keep the nameplate once the peer is there. The
+// public server takes its time over every command, and does one after another,
+// so an earlier release would hold up the first messages. A much later one
+// would leave the code taken if we are killed before it.
+var releaseDelay = 500 * time.Millisecond // a variable for the tests
 
 // Session is one wormhole: a mailbox shared with a single peer, and, once
 // EstablishKey has succeeded, the key shared with them.
@@ -139,13 +146,12 @@ func (s *Session) EstablishKey(ctx context.Context) (verifier []byte, err error)
 	}
 
 	// Both sides hold the mailbox now, so the nameplate can be reused.
-	s.mu.Lock()
-	nameplate := s.nameplate
-	s.nameplate = ""
-	s.mu.Unlock()
-	if err := s.client.release(ctx, nameplate); err != nil {
-		return nil, fmt.Errorf("releasing the code: %w", err)
-	}
+	time.AfterFunc(releaseDelay, func() {
+		if nameplate := s.takeNameplate(); nameplate != "" {
+			// It can only fail if the connection is lost, which others notice.
+			_ = s.client.release(context.WithoutCancel(ctx), nameplate)
+		}
+	})
 
 	mood = MoodScary
 	var payload pakePayload
@@ -186,6 +192,16 @@ func (s *Session) EstablishKey(ctx context.Context) (verifier []byte, err error)
 	s.key = key
 	s.mu.Unlock()
 	return verifier, nil
+}
+
+// takeNameplate returns the nameplate for the caller to release, or nothing if
+// someone else already has.
+func (s *Session) takeNameplate() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nameplate := s.nameplate
+	s.nameplate = ""
+	return nameplate
 }
 
 func (s *Session) sendPhase(ctx context.Context, key []byte, phase string, plaintext []byte) error {
@@ -295,10 +311,6 @@ func (s *Session) Watch(ctx context.Context, check func(data []byte) error) (wat
 // few seconds even if the server is gone, and does nothing the second time.
 func (s *Session) Close(ctx context.Context, mood string) {
 	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		nameplate := s.nameplate
-		s.nameplate = ""
-		s.mu.Unlock()
-		s.client.close(ctx, nameplate, s.mailbox, mood)
+		s.client.close(ctx, s.takeNameplate(), s.mailbox, mood)
 	})
 }
